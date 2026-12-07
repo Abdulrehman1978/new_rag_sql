@@ -80,6 +80,8 @@ FROM <collection>
 #### 실행 순서
 `WHERE (메타데이터 필터 + 검색)` → `LIMIT` (1차 후보군 추출, 미지정 시 `RERANK`가 있으면 `max(TOP * 4, 20)`) → `RERANK ... TOP K` → `ORDER BY` → `SELECT`
 
+* 검색 술어(`SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH`)가 없는 단순 메타데이터/스캔 `SELECT`는 정렬할 점수가 없으므로, 표준 SQL과 동일하게 `ORDER BY`를 적용한 뒤 `LIMIT`을 적용한다.
+
 ### 3.3 `ASK` — 컨텍스트 기반 LLM 답변 생성
 `SELECT` 서브쿼리로 검색된 청크를 컨텍스트로 삼아 LLM 답변을 생성한다.
 

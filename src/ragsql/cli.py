@@ -262,7 +262,7 @@ def main(
         "mode",
         nargs="?",
         choices=["mcp"],
-        help="'mcp' runs a local stdio MCP server for AI agents (requires ragsql[mcp]).",
+        help="'mcp' runs a local stdio MCP server for AI agents (requires the 'mcp' extra).",
     )
     parser.add_argument(
         "--db",
@@ -317,7 +317,10 @@ def main(
             except ModuleNotFoundError as exc:
                 if not (exc.name or "").startswith("mcp"):
                     raise
-                err_stream.write("MCP support requires: pip install 'ragsql[mcp]'\n")
+                err_stream.write(
+                    "MCP support requires the 'mcp' extra: run 'uv sync --extra mcp' "
+                    "in the repository (or 'uv run --extra mcp ragsql mcp').\n"
+                )
                 return 1
             build_server(engine).run("stdio")
             return 0

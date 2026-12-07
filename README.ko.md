@@ -1,0 +1,324 @@
+[English](README.md) | **한국어**
+
+# RAGSQL
+
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+> **RAG 전용 SQL 질의 언어와 규칙 기반 쿼리 옵티마이저 엔진**: 별도 데이터베이스 서버 없이 로컬에서 하이브리드 검색(Vector + BM25), 적응형 리랭킹, 출처 인용이 포함된 LLM 답변 생성, `EXPLAIN ANALYZE` 프로파일링을 실행합니다.
+
+---
+
+## RAGSQL이란?
+
+관계형 데이터베이스가 빠르고 다루기 쉬운 이유는, 개발자는 SQL로 *무엇을* 원하는지만 선언하고 **쿼리 옵티마이저**가 *어떻게* 효율적으로 실행할지를 결정하기 때문입니다. 반면 대부분의 RAG(Retrieval-Augmented Generation) 파이프라인은 명령형 접착 코드로 작성되어, 쿼리 플래너도 자동 최적화도 없고 관측성도 떨어집니다.
+
+**RAGSQL**은 선언형 SQL과 규칙 기반 쿼리 옵티마이저를 로컬 RAG 워크플로에 가져옵니다.
+
+- **RAG를 위한 하나의 선언형 언어**: 문서 적재(`INGEST`), 하이브리드 검색(`SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH`), 리랭킹(`RERANK TOP K`), LLM 생성(`ASK ... WITH CITATIONS`), 프로파일링(`EXPLAIN ANALYZE`)을 깔끔한 SQL 문법으로 표현합니다.
+- **내장 규칙 기반 쿼리 옵티마이저 (`optimize=True/False`)**:
+  1. **메타데이터 Pre-Filter Pushdown**: 벡터/BM25 점수 계산 *전에* 메타데이터 필터를 DuckDB로 내려보냅니다(`prefilter` vs `postfilter`). 두 모드는 같은 행과 점수를 반환하며, 필터가 실행되는 위치만 다릅니다.
+  2. **시맨틱 캐시 조회**: 반복되거나 의미상 같은 `SIMILAR TO` / `HYBRID MATCH` 질의를 캐시에서 바로 돌려줍니다(코사인 유사도 >= 0.95). `KEYWORD MATCH`는 검색어가 정확히 같을 때만(대소문자·공백 정규화 후) 캐시가 적중합니다. 캐시는 LRU로 256개까지 유지되며 `INGEST` / `DROP` 시 자동으로 무효화됩니다.
+  3. **적응형 리랭킹**: 1위 후보가 2위보다 상대 격차 15% 이상(`(s1 - s2) / s1 >= 0.15`) 앞서면 점수 스케일과 상관없이 리랭킹을 생략합니다.
+  4. **후보군 가지치기**: `LIMIT`이 생략되면 1차 후보 추출 개수(`max(top_k * 4, 20)`)를 자동으로 정합니다.
+- **서버 설정 불필요**: **DuckDB**(`:memory:` 또는 로컬 `.duckdb` 파일 하나) 위에서 내장 실행되며, 즉시 테스트할 수 있는 결정적 오프라인 Mock 프로바이더와 실제 모델용 의존성 없는 OpenAI/Ollama 호환 HTTP 프로바이더를 제공합니다.
+- **다국어 토큰화**: Unicode + 한글 바이그램 BM25와 feature hashing이 영어와 한국어 코퍼스 모두에서 잘 동작합니다.
+
+---
+
+## 아키텍처
+
+```text
+[RAGSQL Query]
+      │
+      ▼
+1. Parser (Lark LALR(1) EBNF → Immutable AST)
+      │
+      ▼
+2. Planner & Rule-Based Optimizer (optimize=True / False)
+   ├── Metadata Pre-Filter Pushdown
+   ├── Semantic Cache Lookup
+   ├── Candidate Pruning
+   └── Adaptive Reranking
+      │
+      ├──► StorageBackend (DuckDB: Metadata Filter + Cosine Vector + BM25 + Hybrid)
+      └──► AI Providers (Offline Mock / OpenAI / Local Ollama via `/v1`)
+      │
+      ▼
+3. Structured Result (QueryResult / AskResult + Citations / EXPLAIN ANALYZE Report)
+```
+
+---
+
+## 설치
+
+RAGSQL은 아직 PyPI에 배포되지 않았습니다. 소스에서 설치하세요.
+
+```bash
+git clone https://github.com/jinwoo1125/new_rag_sql.git
+cd new_rag_sql
+uv sync                  # 기본
+uv sync --extra mcp      # 기본 + MCP 서버
+```
+
+또는 pip로 GitHub에서 바로 설치할 수 있습니다.
+
+```bash
+pip install "git+https://github.com/jinwoo1125/new_rag_sql.git"
+# MCP 서버 포함:
+pip install "ragsql[mcp] @ git+https://github.com/jinwoo1125/new_rag_sql.git"
+```
+
+## 빠른 시작 (1분)
+
+```bash
+# 엔드투엔드 데모 실행 (API 키 없이 완전히 오프라인으로 동작)
+uv run ragsql -f examples/demo.sql
+
+# 대화형 SQL 셸 실행
+uv run ragsql
+```
+
+### Python API
+
+저장소 루트에서 실행하세요(`INGEST` 경로는 작업 디렉터리를 기준으로 해석됩니다).
+
+```python
+from ragsql import Engine
+
+engine = Engine()  # Embedded DuckDB (:memory:) + offline deterministic Mock providers
+
+engine.execute("""
+    INGEST FROM 'examples/sample_docs/*.md'
+    INTO knowledge_base
+    CHUNK BY (size = 300, overlap = 40)
+    WITH METADATA (category = 'policy', year = 2026);
+""")
+
+result = engine.execute("""
+    ASK '우리 회사 연차 이월은 최대 며칠까지 가능해?'
+    WITH CONTEXT (
+        SELECT chunk_id, content, source
+        FROM knowledge_base
+        WHERE category = 'policy'
+          AND content HYBRID MATCH '연차 이월 최대 일수' (vector_weight = 0.6, bm25_weight = 0.4)
+        LIMIT 10
+        RERANK TOP 2
+    )
+    WITH CITATIONS;
+""")
+
+print(result.answer)
+for c in result.citations:
+    print(c.chunk_id, c.source, round(c.score, 4))
+```
+
+출력 (Mock LLM은 가장 관련 있는 컨텍스트 청크를 그대로 돌려줍니다):
+
+```text
+[Mock Answer] # 연차 및 휴가 규정 (가상 샘플 문서)
+dc3709923960_0000 examples/sample_docs/hr_leave.md 1.0
+8800f9e44f40_0000 examples/sample_docs/expense.md 0.1665
+```
+
+### OpenAI 또는 로컬 Ollama 연결
+
+API 키는 **절대 하드코딩하지 않습니다**. `OPENAI_API_KEY` 환경 변수로 전달하거나(공식 OpenAI 엔드포인트로만 전송됨) 로컬 Ollama 서버에 연결하세요.
+
+```python
+from ragsql import Engine
+from ragsql.providers import OpenAICompatEmbeddingProvider, OpenAICompatLLMProvider
+
+# OpenAI (reads OPENAI_API_KEY from environment)
+engine = Engine(
+    embedder=OpenAICompatEmbeddingProvider(default_model="text-embedding-3-small"),
+    llm=OpenAICompatLLMProvider(default_model="gpt-4o-mini"),
+)
+
+# Local Ollama (no API key required)
+local_engine = Engine(
+    embedder=OpenAICompatEmbeddingProvider(
+        base_url="http://localhost:11434/v1",
+        default_model="nomic-embed-text",
+    ),
+    llm=OpenAICompatLLMProvider(
+        base_url="http://localhost:11434/v1",
+        default_model="llama3.2",
+    ),
+)
+```
+
+### 파일 접근 정책
+
+기본적으로 `INGEST`는 **작업 디렉터리 안쪽** 파일만 읽습니다(MCP 서버는 서버가 실행되는 디렉터리). 절대 경로, `..`, 디렉터리 밖을 가리키는 심볼릭 링크는 거부되며, 파일 하나당 **10 MiB**로 제한됩니다. 다른 위치의 파일을 적재하려면 명시적으로 허용하세요.
+
+```bash
+uv run ragsql --allow-outside-root
+```
+
+(Python에서는 `Engine(allow_outside_root=True)`)
+
+---
+
+## MCP 서버 (Claude Code, Antigravity, Claude Desktop)
+
+RAGSQL은 로컬 **stdio MCP 서버**(`ragsql mcp`)를 제공합니다. 문법 문서가 포함된 `execute(sql)` 도구 하나를 노출하므로, AI 에이전트가 별도 설정 없이 RAG 컬렉션을 적재·조회·프로파일링할 수 있습니다(네트워크 포트를 열지 않음).
+
+선택 의존성 `mcp`가 필요합니다([설치](#설치) 참고). `/path/to/new_rag_sql`을 clone한 폴더 경로로 바꾸세요. 서버는 그 폴더에서 실행되므로 `INGEST` 경로도 그 폴더를 기준으로 해석됩니다(다른 폴더를 읽으려면 `--allow-outside-root` 추가).
+
+### Claude Code
+
+```bash
+claude mcp add ragsql -- uv --directory /path/to/new_rag_sql run --extra mcp ragsql mcp --db ./ragsql.duckdb
+```
+
+### Antigravity (`~/.gemini/config/mcp_config.json`) & Claude Desktop
+
+```json
+{
+  "mcpServers": {
+    "ragsql": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/path/to/new_rag_sql",
+        "run",
+        "--extra",
+        "mcp",
+        "ragsql",
+        "mcp",
+        "--db",
+        "./ragsql.duckdb",
+        "--provider",
+        "ollama"
+      ]
+    }
+  }
+}
+```
+
+지원하는 CLI & MCP 옵션:
+- `--db <path>`: 컬렉션을 로컬 `.duckdb` 파일에 저장합니다(기본값 `:memory:`).
+- `--provider mock|openai|ollama`: 오프라인 결정적 mock(기본값), OpenAI(`OPENAI_API_KEY` 환경 변수), 로컬 Ollama(`http://localhost:11434/v1`) 중에서 고릅니다.
+- `--embed-model <name>` / `--llm-model <name>`: 기본 임베딩 또는 LLM 모델 이름을 바꿉니다.
+- `--allow-outside-root`: `INGEST`가 작업 디렉터리 밖의 파일을 읽도록 허용합니다(기본값 꺼짐).
+- `--no-optimize`: 규칙 기반 옵티마이저를 끕니다.
+
+---
+
+## `EXPLAIN ANALYZE` 예시
+
+`uv run ragsql -f examples/demo.sql` 실행 결과입니다(실행 시간은 매번 다릅니다).
+
+```sql
+EXPLAIN ANALYZE
+SELECT chunk_id, source, content, SCORE() AS score
+FROM company_docs
+WHERE category = '사내규정'
+  AND content HYBRID MATCH '연차 이월 최대 일수' (vector_weight = 0.6, bm25_weight = 0.4)
+LIMIT 10
+RERANK TOP 2;
+```
+
+```text
+=== EXPLAIN ANALYZE (optimizer=ON) ===
+Applied Rules: metadata_prefilter_pushdown, semantic_cache_lookup, adaptive_rerank
+Backend SQL:   SELECT chunk_id, doc_id, source, content, metadata, list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score FROM "col_company_docs" WHERE (json_type(metadata, '$.category') IN ('VARCHAR') AND json_extract_string(metadata, '$.category') = ?)
+Steps:
+  1. EmbedQuery: kind=hybrid [rows: 1->1 | 0.197 ms]
+  2. SemanticCacheLookup: MISS [0.001 ms]
+  3. BackendRetrieval: collection=company_docs, search=hybrid, filter_mode=prefilter, limit=10 [rows: 4 | 0.900 ms]
+  4. AdaptiveRerank: skipped (top-1 relative gap 0.834 >= 0.15) [rows: 4->2 | 0.003 ms]
+  5. Project: columns=['chunk_id', 'source', 'content', 'score'] [rows: 2->2 | 0.008 ms]
+Total Time: 1.148 ms
+```
+
+`EXPLAIN`만 쓰면 실행하지 않고 계획만 보여 줍니다. 실행 순서는 `WHERE` → `LIMIT`(점수순 후보 추출) → `RERANK` → `ORDER BY` → `SELECT`입니다.
+
+```bash
+uv run ragsql -c "INGEST FROM 'examples/sample_docs/*.md' INTO company_docs; EXPLAIN SELECT chunk_id, source FROM company_docs WHERE content KEYWORD MATCH '재택근무' ORDER BY source ASC LIMIT 3 RERANK TOP 2;"
+```
+
+```text
+=== EXPLAIN (optimizer=ON) ===
+Applied Rules: semantic_cache_lookup, adaptive_rerank
+Backend SQL:   SELECT chunk_id, doc_id, source, content, metadata FROM "col_company_docs"
+Steps:
+  1. SemanticCacheLookup: exact query match
+  2. BackendRetrieval: collection=company_docs, search=keyword, filter_mode=none, limit=3
+  3. AdaptiveRerank: model=default, top_k=2
+  4. OrderBy: source ASC
+  5. Project: Format output columns
+```
+
+---
+
+## 벤치마크 결과
+
+로컬에서 재현하려면:
+
+```bash
+uv run python benchmarks/run_eval.py
+# 실제 임베딩, 예: 로컬 Ollama
+uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed-text
+```
+
+옵션: `--provider mock|ollama|openai`(기본값 `mock`, 완전 오프라인), `--embed-model`, `--base-url`, `--distractors N`(카테고리당 distractor 청크 수, 기본값 38).
+
+5개 카테고리, 200개 청크의 합성 코퍼스에서 측정했습니다(평가 질의 10개, 내장 DuckDB, 오프라인 Mock 프로바이더). 지연 시간은 한 기기에서 한 번 실행한 값이며 실행마다 달라집니다. 패스당 질의가 10개라 p95는 사실상 가장 느린 질의의 값입니다.
+
+### 1. 검색 전략 비교 (Top-3, `optimizer=OFF`)
+
+| Strategy | Recall@3 | MRR | Avg Latency |
+| :--- | :---: | :---: | :---: |
+| Vector Only (`SIMILAR TO`) | 1.00 | 1.00 | 1.75 ms |
+| BM25 Only (`KEYWORD MATCH`) | 1.00 | 1.00 | 3.31 ms |
+| Hybrid (0.6 Vec + 0.4 BM25) | 1.00 | 1.00 | 3.83 ms |
+| Hybrid + Rerank (`TOP 3`) | 1.00 | 1.00 | 4.44 ms |
+
+### 2a. 콜드 질의: 옵티마이저 OFF vs ON (메타데이터 필터 + Hybrid + Rerank, 두 모드 모두 `LIMIT 20`)
+
+각 모드가 자기 전용 새 엔진에서 서로 다른 질의 10개를 한 번씩만 실행하므로 시맨틱 캐시는 적중하지 않습니다(실행 중 캐시 적중 0건을 assert로 확인). 두 모드가 같은 20개 후보를 리랭크하므로, 차이는 prefilter pushdown과 적응형 리랭킹뿐입니다.
+
+| Mode | Recall@3 | MRR | Avg Latency | p95 Latency | Cache Hits | Adaptive Rerank Skips |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Optimizer OFF** | 1.00 | 1.00 | 2.16 ms | 2.24 ms | 0 | 0 |
+| **Optimizer ON** | 1.00 | 1.00 | **1.60 ms** | 1.82 ms | 0 | 10 |
+
+### 2b. 반복 워크로드(웜): 옵티마이저 ON, 같은 질의 10개를 두 번
+
+| Pass | Recall@3 | MRR | Avg Latency | p95 Latency | Cache Hits | Adaptive Rerank Skips |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Pass 1 (cold) | 1.00 | 1.00 | 1.58 ms | 1.70 ms | 0 | 10 |
+| Pass 2 (warm) | 1.00 | 1.00 | **0.41 ms** | 0.43 ms | 10 | 0 |
+
+> **결과**: 콜드 질의에서 옵티마이저는 **1.35배 빠르고**, 반복 질의는 시맨틱 캐시 덕분에 **3.82배 빠릅니다**. 이 코퍼스에서 Recall@3과 MRR은 변하지 않았습니다. 합성 코퍼스와 mock 임베더·리랭커 기준이므로 실제 임베딩/LLM 모델에서는 Recall과 지연 시간이 다를 수 있습니다(원격·GPU 리랭커나 LLM API를 쓰면 절감 효과가 더 커집니다).
+
+Ollama나 다른 실제 모델로 돌려 보셨나요? [GitHub Issue](https://github.com/jinwoo1125/new_rag_sql/issues)로 결과를 공유해 주세요.
+
+---
+
+## 기여 & 이슈
+
+기여, 버그 제보, 기능 아이디어 모두 환영합니다!
+
+1. **이슈 열기**: 버그나 문법 엣지 케이스를 찾았거나 새 옵티마이저 규칙·백엔드(예: `pgvector`, Qdrant, PDF 로더)를 제안하고 싶다면 GitHub Issue를 열어 주세요.
+2. **Pull Request 제출**:
+   - 저장소를 fork하고 기능 브랜치를 만드세요.
+   - 변경은 작게 유지하고 새 동작에는 단위 테스트를 추가하세요.
+   - PR을 열기 전에 모든 검사가 통과하는지 확인하세요:
+     ```bash
+     uv sync --extra dev
+     uv run pytest
+     uv run ruff check .
+     ```
+   - API 키, `.env` 파일, 로컬 데이터베이스 파일은 절대 커밋하지 마세요.
+
+전체 RAGSQL v0.1 언어 명세와 EBNF 문법은 [docs/spec.md](docs/spec.md)를 참고하세요.
+
+---
+
+## 라이선스
+
+이 프로젝트는 **MIT License**를 따릅니다. 자세한 내용은 [LICENSE](LICENSE)를 참고하세요.
+출처를 표시하면 소프트웨어를 자유롭게 사용, 복사, 수정, 병합, 게시, 배포, 서브라이선스 및 판매할 수 있습니다.

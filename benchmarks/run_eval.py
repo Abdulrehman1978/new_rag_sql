@@ -1,7 +1,15 @@
-"""Reproducible offline benchmark comparing retrieval strategies and Query Optimizer ON vs OFF."""
+"""Reproducible benchmark comparing retrieval strategies and Query Optimizer ON vs OFF.
+
+Runs fully offline with the mock providers by default:
+
+    uv run python benchmarks/run_eval.py
+    uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed-text
+"""
 
 from __future__ import annotations
 
+import argparse
+import math
 import statistics
 import time
 from collections.abc import Callable
@@ -9,7 +17,13 @@ from dataclasses import dataclass
 
 from ragsql import Engine, QueryResult
 from ragsql.backends import ChunkRecord, DuckDBBackend
-from ragsql.providers import MockEmbeddingProvider, MockRerankerProvider
+from ragsql.cli import _PROVIDER_DEFAULTS
+from ragsql.providers import (
+    EmbeddingProvider,
+    MockEmbeddingProvider,
+    MockRerankerProvider,
+    OpenAICompatEmbeddingProvider,
+)
 
 CATEGORIES = ("hr", "engineering", "security", "finance", "product")
 
@@ -89,7 +103,7 @@ EVAL_CASES: list[EvalCase] = [
 
 
 def _build_corpus(
-    embedder: MockEmbeddingProvider,
+    embedder: EmbeddingProvider,
     distractors_per_cat: int = 38,
 ) -> list[ChunkRecord]:
     raw_items: list[tuple[str, str, str]] = list(TARGET_DOCS)
@@ -116,13 +130,12 @@ def _build_corpus(
     ]
 
 
-def _eval_queries(
+def _eval_pass(
     engine: Engine,
     sql_builder: Callable[[EvalCase], str],
     cases: list[EvalCase],
     *,
     optimize: bool,
-    passes: int = 1,
 ) -> dict[str, float | int]:
     recalls: list[float] = []
     mrrs: list[float] = []
@@ -130,53 +143,98 @@ def _eval_queries(
     cache_hits = 0
     rerank_skips = 0
 
-    for _ in range(passes):
-        for case in cases:
-            sql = sql_builder(case)
-            t0 = time.perf_counter()
-            res = engine.execute(sql, optimize=optimize)
-            latencies_ms.append((time.perf_counter() - t0) * 1000.0)
-            assert isinstance(res, QueryResult)
-            if res.cache_hit:
-                cache_hits += 1
-            if res.rerank_skipped:
-                rerank_skips += 1
+    for case in cases:
+        sql = sql_builder(case)
+        t0 = time.perf_counter()
+        res = engine.execute(sql, optimize=optimize)
+        latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert isinstance(res, QueryResult)
+        if res.cache_hit:
+            cache_hits += 1
+        elif res.rerank_skipped:  # a cache hit skips retrieval entirely; count it once
+            rerank_skips += 1
 
-            returned_docs = [row["doc_id"] for row in res.rows]
-            if case.target_doc_id in returned_docs:
-                rank = returned_docs.index(case.target_doc_id) + 1
-                recalls.append(1.0)
-                mrrs.append(1.0 / rank)
-            else:
-                recalls.append(0.0)
-                mrrs.append(0.0)
+        returned_docs = [row["doc_id"] for row in res.rows]
+        if case.target_doc_id in returned_docs:
+            rank = returned_docs.index(case.target_doc_id) + 1
+            recalls.append(1.0)
+            mrrs.append(1.0 / rank)
+        else:
+            recalls.append(0.0)
+            mrrs.append(0.0)
 
     return {
         "recall_at_3": statistics.mean(recalls),
         "mrr": statistics.mean(mrrs),
         "avg_ms": statistics.mean(latencies_ms),
-        "p95_ms": sorted(latencies_ms)[int(len(latencies_ms) * 0.95) - 1],
+        "p95_ms": sorted(latencies_ms)[math.ceil(len(latencies_ms) * 0.95) - 1],  # nearest rank
         "cache_hits": cache_hits,
         "rerank_skips": rerank_skips,
     }
 
 
 def _optimizer_sql(case: EvalCase) -> str:
+    # Explicit LIMIT: both optimizer modes rerank the same 20 candidates, so candidate
+    # pruning (which only applies when LIMIT is omitted) does not skew the comparison.
     return (
         f"SELECT doc_id, SCORE() AS score FROM bench "
         f"WHERE category = '{case.category}' "
         f"AND content HYBRID MATCH '{case.query}' (vector_weight = 0.6, bm25_weight = 0.4) "
-        f"RERANK TOP 3"
+        f"LIMIT 20 RERANK TOP 3"
     )
 
 
-def main() -> None:
-    embedder = MockEmbeddingProvider()
-    chunks = _build_corpus(embedder)
+def _fresh_engine(chunks: list[ChunkRecord], embedder: EmbeddingProvider) -> Engine:
+    backend = DuckDBBackend()
+    backend.upsert_chunks("bench", chunks)
+    engine = Engine(backend=backend, embedder=embedder, reranker=MockRerankerProvider())
+    # Untimed warm-up of the hybrid + rerank path; optimize=False so no cache entry is created.
+    engine.execute(
+        "SELECT chunk_id FROM bench WHERE content HYBRID MATCH 'warm up' LIMIT 20 RERANK TOP 3",
+        optimize=False,
+    )
+    return engine
+
+
+def _fmt(m: dict[str, float | int]) -> str:
+    return (
+        f"Recall@3: {m['recall_at_3']:.2f} | MRR: {m['mrr']:.2f} | "
+        f"Avg: {m['avg_ms']:.2f} ms | p95: {m['p95_ms']:.2f} ms | "
+        f"CacheHits: {m['cache_hits']} | RerankSkips: {m['rerank_skips']}"
+    )
+
+
+def _make_embedder(args: argparse.Namespace) -> EmbeddingProvider:
+    if args.provider == "mock":
+        return MockEmbeddingProvider()
+    default_url, default_model, _ = _PROVIDER_DEFAULTS[args.provider]
+    return OpenAICompatEmbeddingProvider(
+        base_url=args.base_url or default_url,
+        api_key="" if args.provider == "ollama" else None,  # never send OPENAI_API_KEY to Ollama
+        default_model=args.embed_model or default_model,
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="RAGSQL retrieval / optimizer benchmark.")
+    parser.add_argument("--provider", choices=["mock", "ollama", "openai"], default="mock")
+    parser.add_argument("--embed-model", help="Embedding model (ollama/openai only).")
+    parser.add_argument("--base-url", help="OpenAI-compatible base URL (ollama/openai only).")
+    parser.add_argument(
+        "--distractors", type=int, default=38, help="Distractor chunks per category (default 38)."
+    )
+    args = parser.parse_args(argv)
+    if args.provider == "mock" and (args.embed_model or args.base_url):
+        parser.error("--embed-model/--base-url need --provider ollama or openai")
+    if args.distractors < 0:
+        parser.error("--distractors must be >= 0")
+
+    embedder = _make_embedder(args)
+    chunks = _build_corpus(embedder, args.distractors)
 
     print(
         f"Corpus: {len(chunks)} chunks across {len(CATEGORIES)} categories | "
-        f"Queries: {len(EVAL_CASES)}"
+        f"Queries: {len(EVAL_CASES)} | Embedder: {args.provider}"
     )
     print("\n=== Experiment 1: Retrieval Strategy Comparison (Top-3, optimizer=OFF) ===")
     strategies: list[tuple[str, Callable[[EvalCase], str]]] = [
@@ -213,34 +271,47 @@ def main() -> None:
     ]
 
     for label, builder in strategies:
-        backend = DuckDBBackend()
-        backend.upsert_chunks("bench", chunks)
-        engine = Engine(backend=backend, embedder=embedder, reranker=MockRerankerProvider())
-        m = _eval_queries(engine, builder, EVAL_CASES, optimize=False, passes=1)
+        engine = _fresh_engine(chunks, embedder)
+        m = _eval_pass(engine, builder, EVAL_CASES, optimize=False)
         print(
             f"- {label:28s} | Recall@3: {m['recall_at_3']:.2f} | MRR: {m['mrr']:.2f} | "
             f"Avg: {m['avg_ms']:.2f} ms"
         )
         engine.close()
 
-    print("\n=== Experiment 2: Query Optimizer OFF vs ON (Filter + Hybrid + Rerank, 2 passes) ===")
-    results: dict[str, dict[str, float | int]] = {}
-    for mode, opt_flag in [("Optimizer OFF", False), ("Optimizer ON ", True)]:
-        backend = DuckDBBackend()
-        backend.upsert_chunks("bench", chunks)
-        engine = Engine(backend=backend, embedder=embedder, reranker=MockRerankerProvider())
-        m = _eval_queries(engine, _optimizer_sql, EVAL_CASES, optimize=opt_flag, passes=2)
-        results[mode] = m
-        print(
-            f"- {mode} | Recall@3: {m['recall_at_3']:.2f} | MRR: {m['mrr']:.2f} | "
-            f"Avg: {m['avg_ms']:.2f} ms | p95: {m['p95_ms']:.2f} ms | "
-            f"CacheHits: {m['cache_hits']} | RerankSkips: {m['rerank_skips']}"
-        )
+    print(
+        "\n=== Experiment 2a: Cold Queries, Optimizer OFF vs ON "
+        "(Filter + Hybrid + Rerank, LIMIT 20 both, no cache hits) ==="
+    )
+    # Each mode runs the 10 distinct queries once on its own fresh engine, so the semantic
+    # cache can never hit: the difference is only prefilter pushdown + adaptive rerank.
+    cold: dict[bool, dict[str, float | int]] = {}
+    for label, opt_flag in [("Optimizer OFF", False), ("Optimizer ON ", True)]:
+        engine = _fresh_engine(chunks, embedder)
+        cold[opt_flag] = _eval_pass(engine, _optimizer_sql, EVAL_CASES, optimize=opt_flag)
         engine.close()
+        assert cold[opt_flag]["cache_hits"] == 0
+        print(f"- {label} | {_fmt(cold[opt_flag])}")
+    off_ms = float(cold[False]["avg_ms"])
+    on_ms = max(float(cold[True]["avg_ms"]), 1e-6)
+    print(f"Cold-query speedup (Avg Latency): {off_ms / on_ms:.2f}x")
 
-    off_ms = float(results["Optimizer OFF"]["avg_ms"])
-    on_ms = max(float(results["Optimizer ON "]["avg_ms"]), 1e-6)
-    print(f"\nOptimizer Speedup (Avg Latency): {off_ms / on_ms:.2f}x faster")
+    print("\n=== Experiment 2b: Warm Repeated Workload, Optimizer ON (same 10 queries x 2) ===")
+    engine = _fresh_engine(chunks, embedder)
+    first, second = (
+        _eval_pass(engine, _optimizer_sql, EVAL_CASES, optimize=True) for _ in range(2)
+    )
+    engine.close()
+    print(f"- Pass 1 (cold) | {_fmt(first)}")
+    print(f"- Pass 2 (warm) | {_fmt(second)}")
+    warm_speedup = float(first["avg_ms"]) / max(float(second["avg_ms"]), 1e-6)
+    print(f"Semantic-cache speedup on repeats (Avg Latency): {warm_speedup:.2f}x")
+
+    print(
+        "\nNote: synthetic corpus, mock reranker"
+        + (" and mock embedder" if args.provider == "mock" else "")
+        + "; Recall and latency with real embedding/LLM models will differ."
+    )
 
 
 if __name__ == "__main__":

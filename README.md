@@ -1,9 +1,11 @@
+**English** | [한국어](README.ko.md)
+
 # RAGSQL
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-> **A RAG-native SQL query language and rule-based query optimizer engine** — run local hybrid retrieval (Vector + BM25), adaptive reranking, LLM answer generation with citations, and `EXPLAIN ANALYZE` profiling without managing a separate database server.
+> **A RAG-native SQL query language and rule-based query optimizer engine**: run local hybrid retrieval (Vector + BM25), adaptive reranking, LLM answer generation with citations, and `EXPLAIN ANALYZE` profiling without managing a separate database server.
 
 ---
 
@@ -15,10 +17,10 @@ Relational databases are fast and easy to reason about because developers declar
 
 - **One Declarative Language for RAG**: Express document ingestion (`INGEST`), hybrid retrieval (`SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH`), reranking (`RERANK TOP K`), LLM generation (`ASK ... WITH CITATIONS`), and profiling (`EXPLAIN ANALYZE`) in clean SQL syntax.
 - **Built-in Rule-Based Query Optimizer (`optimize=True/False`)**:
-  1. **Metadata Pre-Filter Pushdown** — pushes metadata filters into DuckDB *before* vector/BM25 scoring (`prefilter` vs `postfilter`).
-  2. **Semantic Cache Lookup** — serves repeated or semantically equivalent queries directly from cache (cosine similarity >= threshold), with automatic invalidation on `INGEST` / `DROP`.
-  3. **Adaptive Reranking** — skips expensive cross-encoder reranking when the top-1 candidate margin already exceeds the confidence threshold.
-  4. **Candidate Pruning** — automatically selects an optimal first-stage candidate fetch limit (`max(top_k * 4, 20)`) when `LIMIT` is omitted.
+  1. **Metadata Pre-Filter Pushdown**: pushes metadata filters into DuckDB *before* vector/BM25 scoring (`prefilter` vs `postfilter`). Both modes return identical rows and scores; only where the filter runs differs.
+  2. **Semantic Cache Lookup**: serves repeated or semantically equivalent `SIMILAR TO` / `HYBRID MATCH` queries from cache (cosine similarity >= 0.95). `KEYWORD MATCH` hits only on the exact query (case- and whitespace-normalized). The cache is LRU-bounded (256 entries) and invalidated on `INGEST` / `DROP`.
+  3. **Adaptive Reranking**: skips reranking when the top-1 candidate already leads the runner-up by a relative gap of at least 15% (`(s1 - s2) / s1 >= 0.15`), independent of the score scale.
+  4. **Candidate Pruning**: automatically selects a first-stage candidate fetch limit (`max(top_k * 4, 20)`) when `LIMIT` is omitted.
 - **Zero Server Setup**: Runs embedded on **DuckDB** (`:memory:` or a single local `.duckdb` file), with deterministic offline Mock providers for instant testing and zero-dependency OpenAI/Ollama-compatible HTTP providers for real models.
 - **Multilingual Tokenization**: Built-in Unicode + Hangul bigram BM25 and feature hashing work cleanly across both English and Korean corpora.
 
@@ -48,13 +50,28 @@ Relational databases are fast and easy to reason about because developers declar
 
 ---
 
-## Quickstart (1 Minute)
+## Installation
+
+RAGSQL is not published on PyPI yet. Install it from source:
 
 ```bash
 git clone https://github.com/jinwoo1125/new_rag_sql.git
 cd new_rag_sql
-uv sync --extra dev
+uv sync                  # core
+uv sync --extra mcp      # core + MCP server
+```
 
+Or install directly from GitHub with pip:
+
+```bash
+pip install "git+https://github.com/jinwoo1125/new_rag_sql.git"
+# with the MCP server:
+pip install "ragsql[mcp] @ git+https://github.com/jinwoo1125/new_rag_sql.git"
+```
+
+## Quickstart (1 Minute)
+
+```bash
 # Run the end-to-end demo (works completely offline without API keys)
 uv run ragsql -f examples/demo.sql
 
@@ -64,25 +81,27 @@ uv run ragsql
 
 ### Python API
 
+Run from the repository root (`INGEST` paths resolve against the working directory):
+
 ```python
 from ragsql import Engine
 
 engine = Engine()  # Embedded DuckDB (:memory:) + offline deterministic Mock providers
 
 engine.execute("""
-    INGEST FROM 'docs/*.md'
+    INGEST FROM 'examples/sample_docs/*.md'
     INTO knowledge_base
     CHUNK BY (size = 300, overlap = 40)
     WITH METADATA (category = 'policy', year = 2026);
 """)
 
 result = engine.execute("""
-    ASK 'How many unused vacation days can be carried over?'
+    ASK '우리 회사 연차 이월은 최대 며칠까지 가능해?'
     WITH CONTEXT (
         SELECT chunk_id, content, source
         FROM knowledge_base
         WHERE category = 'policy'
-          AND content HYBRID MATCH 'vacation carryover limit' (vector_weight = 0.6, bm25_weight = 0.4)
+          AND content HYBRID MATCH '연차 이월 최대 일수' (vector_weight = 0.6, bm25_weight = 0.4)
         LIMIT 10
         RERANK TOP 2
     )
@@ -90,12 +109,21 @@ result = engine.execute("""
 """)
 
 print(result.answer)
-print(result.citations)
+for c in result.citations:
+    print(c.chunk_id, c.source, round(c.score, 4))
+```
+
+Output (the sample documents are Korean; the Mock LLM echoes the top context chunk):
+
+```text
+[Mock Answer] # 연차 및 휴가 규정 (가상 샘플 문서)
+dc3709923960_0000 examples/sample_docs/hr_leave.md 1.0
+8800f9e44f40_0000 examples/sample_docs/expense.md 0.1665
 ```
 
 ### Connecting OpenAI or Local Ollama
 
-API keys are **never hardcoded** — pass them via environment variables (`OPENAI_API_KEY`) or connect to a local Ollama server:
+API keys are **never hardcoded**. Pass them via the `OPENAI_API_KEY` environment variable (sent only to the official OpenAI endpoint) or connect to a local Ollama server:
 
 ```python
 from ragsql import Engine
@@ -120,23 +148,28 @@ local_engine = Engine(
 )
 ```
 
+### File Access Policy
+
+By default `INGEST` only reads files **inside the working directory** (for the MCP server, the directory it runs in). Absolute paths, `..` and symlinks that lead outside it are rejected, and each file is limited to **10 MiB**. To ingest files elsewhere, opt in explicitly:
+
+```bash
+uv run ragsql --allow-outside-root
+```
+
+(`Engine(allow_outside_root=True)` in Python.)
+
 ---
 
 ## MCP Server (Claude Code, Antigravity, Claude Desktop)
 
 RAGSQL ships with a local **stdio MCP server** (`ragsql mcp`) that exposes a single `execute(sql)` tool with embedded syntax documentation so AI agents can ingest, query, and profile RAG collections out of the box (no open network ports).
 
-Install with the optional `mcp` extra:
-
-```bash
-uv sync --extra mcp
-# or: pip install 'ragsql[mcp]'
-```
+It needs the optional `mcp` extra (see [Installation](#installation)). Replace `/path/to/new_rag_sql` with the folder you cloned. The server runs in that folder, so `INGEST` paths resolve there (add `--allow-outside-root` to read other folders).
 
 ### Claude Code
 
 ```bash
-claude mcp add ragsql -- uv --directory /path/to/new_rag_sql run ragsql mcp --db ./ragsql.duckdb
+claude mcp add ragsql -- uv --directory /path/to/new_rag_sql run --extra mcp ragsql mcp --db ./ragsql.duckdb
 ```
 
 ### Antigravity (`~/.gemini/config/mcp_config.json`) & Claude Desktop
@@ -150,10 +183,12 @@ claude mcp add ragsql -- uv --directory /path/to/new_rag_sql run ragsql mcp --db
         "--directory",
         "/path/to/new_rag_sql",
         "run",
+        "--extra",
+        "mcp",
         "ragsql",
         "mcp",
         "--db",
-        "/path/to/ragsql.duckdb",
+        "./ragsql.duckdb",
         "--provider",
         "ollama"
       ]
@@ -166,17 +201,21 @@ Supported CLI & MCP flags:
 - `--db <path>`: Persist collections to a local `.duckdb` file (default `:memory:`).
 - `--provider mock|openai|ollama`: Choose offline deterministic mock (default), OpenAI (`OPENAI_API_KEY` env var), or local Ollama (`http://localhost:11434/v1`).
 - `--embed-model <name>` / `--llm-model <name>`: Override default embedding or LLM model names.
+- `--allow-outside-root`: Allow `INGEST` to read files outside the working directory (off by default).
+- `--no-optimize`: Disable the rule-based optimizer.
 
 ---
 
 ## `EXPLAIN ANALYZE` Example
 
+From `uv run ragsql -f examples/demo.sql` (timings vary per run):
+
 ```sql
 EXPLAIN ANALYZE
 SELECT chunk_id, source, content, SCORE() AS score
 FROM company_docs
-WHERE category = 'policy'
-  AND content HYBRID MATCH 'vacation carryover' (vector_weight = 0.6, bm25_weight = 0.4)
+WHERE category = '사내규정'
+  AND content HYBRID MATCH '연차 이월 최대 일수' (vector_weight = 0.6, bm25_weight = 0.4)
 LIMIT 10
 RERANK TOP 2;
 ```
@@ -184,17 +223,32 @@ RERANK TOP 2;
 ```text
 === EXPLAIN ANALYZE (optimizer=ON) ===
 Applied Rules: metadata_prefilter_pushdown, semantic_cache_lookup, adaptive_rerank
-Backend SQL:   SELECT chunk_id, doc_id, source, content, metadata,
-                      COALESCE(list_cosine_similarity(embedding, CAST(? AS DOUBLE[])), 0.0) AS vec_score
-               FROM "col_company_docs"
-               WHERE (json_extract_string(metadata, '$.category') = ?)
+Backend SQL:   SELECT chunk_id, doc_id, source, content, metadata, list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score FROM "col_company_docs" WHERE (json_type(metadata, '$.category') IN ('VARCHAR') AND json_extract_string(metadata, '$.category') = ?)
 Steps:
-  1. EmbedQuery: kind=hybrid [rows: 1->1 | 0.036 ms]
+  1. EmbedQuery: kind=hybrid [rows: 1->1 | 0.197 ms]
   2. SemanticCacheLookup: MISS [0.001 ms]
-  3. BackendRetrieval: collection=company_docs, search=hybrid, filter_mode=prefilter, limit=10 [rows: -->4 | 0.998 ms]
-  4. AdaptiveRerank: skipped (top-1 margin 0.834 >= 0.15) [rows: 4->2 | 0.004 ms]
+  3. BackendRetrieval: collection=company_docs, search=hybrid, filter_mode=prefilter, limit=10 [rows: 4 | 0.900 ms]
+  4. AdaptiveRerank: skipped (top-1 relative gap 0.834 >= 0.15) [rows: 4->2 | 0.003 ms]
   5. Project: columns=['chunk_id', 'source', 'content', 'score'] [rows: 2->2 | 0.008 ms]
-Total Time: 1.085 ms
+Total Time: 1.148 ms
+```
+
+Plain `EXPLAIN` shows the plan without running it. Execution order is `WHERE` → `LIMIT` (candidates by score) → `RERANK` → `ORDER BY` → `SELECT`:
+
+```bash
+uv run ragsql -c "INGEST FROM 'examples/sample_docs/*.md' INTO company_docs; EXPLAIN SELECT chunk_id, source FROM company_docs WHERE content KEYWORD MATCH '재택근무' ORDER BY source ASC LIMIT 3 RERANK TOP 2;"
+```
+
+```text
+=== EXPLAIN (optimizer=ON) ===
+Applied Rules: semantic_cache_lookup, adaptive_rerank
+Backend SQL:   SELECT chunk_id, doc_id, source, content, metadata FROM "col_company_docs"
+Steps:
+  1. SemanticCacheLookup: exact query match
+  2. BackendRetrieval: collection=company_docs, search=keyword, filter_mode=none, limit=3
+  3. AdaptiveRerank: model=default, top_k=2
+  4. OrderBy: source ASC
+  5. Project: Format output columns
 ```
 
 ---
@@ -205,27 +259,42 @@ Reproduce locally with:
 
 ```bash
 uv run python benchmarks/run_eval.py
+# real embeddings, e.g. a local Ollama:
+uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed-text
 ```
 
-Measured on a 200-chunk synthetic corpus across 5 categories (10 evaluation queries, embedded DuckDB, offline Mock providers):
+Options: `--provider mock|ollama|openai` (default `mock`, fully offline), `--embed-model`, `--base-url`, `--distractors N` (distractor chunks per category, default 38).
+
+Measured on a 200-chunk synthetic corpus across 5 categories (10 evaluation queries, embedded DuckDB, offline Mock providers). Latencies are from a single run on one machine and vary between runs; with 10 queries per pass, p95 is effectively the slowest query.
 
 ### 1. Retrieval Strategy Comparison (Top-3, `optimizer=OFF`)
 
 | Strategy | Recall@3 | MRR | Avg Latency |
 | :--- | :---: | :---: | :---: |
-| Vector Only (`SIMILAR TO`) | 1.00 | 1.00 | 1.45 ms |
-| BM25 Only (`KEYWORD MATCH`) | 1.00 | 1.00 | 2.46 ms |
-| Hybrid (0.6 Vec + 0.4 BM25) | 1.00 | 1.00 | 3.05 ms |
-| Hybrid + Rerank (`TOP 3`) | 1.00 | 1.00 | 3.15 ms |
+| Vector Only (`SIMILAR TO`) | 1.00 | 1.00 | 1.75 ms |
+| BM25 Only (`KEYWORD MATCH`) | 1.00 | 1.00 | 3.31 ms |
+| Hybrid (0.6 Vec + 0.4 BM25) | 1.00 | 1.00 | 3.83 ms |
+| Hybrid + Rerank (`TOP 3`) | 1.00 | 1.00 | 4.44 ms |
 
-### 2. Query Optimizer OFF vs ON (Metadata Filter + Hybrid + Rerank, 2 passes = 20 queries)
+### 2a. Cold Queries: Optimizer OFF vs ON (Metadata Filter + Hybrid + Rerank, `LIMIT 20` in both modes)
+
+Each mode runs the 10 distinct queries once on its own fresh engine, so the semantic cache never hits (the run asserts 0 cache hits). Both modes rerank the same 20 candidates, so the difference is only prefilter pushdown and adaptive reranking.
 
 | Mode | Recall@3 | MRR | Avg Latency | p95 Latency | Cache Hits | Adaptive Rerank Skips |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Optimizer OFF** | 1.00 | 1.00 | 3.26 ms | 3.37 ms | 0 | 0 |
-| **Optimizer ON** | 1.00 | 1.00 | **0.82 ms** | **1.45 ms** | 10 | 20 |
+| **Optimizer OFF** | 1.00 | 1.00 | 2.16 ms | 2.24 ms | 0 | 0 |
+| **Optimizer ON** | 1.00 | 1.00 | **1.60 ms** | 1.82 ms | 0 | 10 |
 
-> **Result**: **~3.9x faster** average latency with **0% accuracy loss** (even larger savings when paired with remote/GPU cross-encoders and LLM APIs).
+### 2b. Warm Repeated Workload: Optimizer ON, same 10 queries twice
+
+| Pass | Recall@3 | MRR | Avg Latency | p95 Latency | Cache Hits | Adaptive Rerank Skips |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Pass 1 (cold) | 1.00 | 1.00 | 1.58 ms | 1.70 ms | 0 | 10 |
+| Pass 2 (warm) | 1.00 | 1.00 | **0.41 ms** | 0.43 ms | 10 | 0 |
+
+> **Result**: on cold queries the optimizer is **1.35x faster**; repeated queries are served from the semantic cache **3.82x faster**. Recall@3 and MRR are unchanged on this corpus. This is a synthetic corpus with a mock embedder and reranker, so Recall and latency with real embedding/LLM models will differ (savings grow with remote or GPU rerankers and LLM APIs).
+
+Ran it with Ollama or another real model? Please share your numbers in a [GitHub Issue](https://github.com/jinwoo1125/new_rag_sql/issues).
 
 ---
 
@@ -233,12 +302,13 @@ Measured on a 200-chunk synthetic corpus across 5 categories (10 evaluation quer
 
 Contributions, bug reports, and feature ideas are very welcome!
 
-1. **Open an Issue**: Found a bug, grammar edge case, or want to propose a new optimizer rule or backend (e.g., `pgvector`, Qdrant, PDF loader, MCP server)? Feel free to open a GitHub Issue.
+1. **Open an Issue**: Found a bug, grammar edge case, or want to propose a new optimizer rule or backend (e.g., `pgvector`, Qdrant, PDF loader)? Feel free to open a GitHub Issue.
 2. **Submit a Pull Request**:
    - Fork the repository and create a feature branch.
    - Keep changes focused and add unit tests for new behavior.
    - Make sure all checks pass before opening a PR:
      ```bash
+     uv sync --extra dev
      uv run pytest
      uv run ruff check .
      ```
@@ -250,5 +320,5 @@ See [docs/spec.md](docs/spec.md) for the full RAGSQL v0.1 language specification
 
 ## License
 
-This project is licensed under the **MIT License** — see [LICENSE](LICENSE) for details.
+This project is licensed under the **MIT License**. See [LICENSE](LICENSE) for details.
 You are free to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the software with attribution.
