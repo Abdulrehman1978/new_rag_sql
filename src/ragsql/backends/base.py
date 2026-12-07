@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from ragsql.ast import ScalarValue, ScoreExpr
+from ragsql.ast import ColumnExpr, ScalarValue, ScoreExpr
 from ragsql.planner import SelectPlan
 
 
@@ -45,11 +45,16 @@ def order_hits(plan: SelectPlan, hits: list[SearchHit]) -> list[SearchHit]:
     score_aliases = {p.alias for p in plan.projections if isinstance(p.expr, ScoreExpr)}
     if isinstance(expr, ScoreExpr) or expr.name in score_aliases:
         return sorted(hits, key=lambda h: h.score, reverse=reverse)
-    present = [h for h in hits if hit_field(h, expr.name) is not None]
-    missing = [h for h in hits if hit_field(h, expr.name) is None]
+    field_name = expr.name
+    for projection in plan.projections:
+        if projection.alias == expr.name and isinstance(projection.expr, ColumnExpr):
+            field_name = projection.expr.name
+            break
+    present = [h for h in hits if hit_field(h, field_name) is not None]
+    missing = [h for h in hits if hit_field(h, field_name) is None]
 
     def key(h: SearchHit) -> tuple[int, Any]:
-        v = hit_field(h, expr.name)
+        v = hit_field(h, field_name)
         return (0, v) if isinstance(v, int | float) else (1, str(v))  # numbers before strings
 
     return sorted(present, key=key, reverse=reverse) + missing

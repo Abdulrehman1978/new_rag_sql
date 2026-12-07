@@ -239,6 +239,19 @@ def test_order_by_applies_after_limit_and_rerank(tmp_path: Path) -> None:
     engine.close()
 
 
+def test_order_by_non_score_projection_alias(tmp_path: Path) -> None:
+    engine = _yearly_docs(tmp_path)
+    query = (
+        "SELECT source AS s FROM d WHERE content SIMILAR TO '연차 이월 규정' "
+        "ORDER BY s DESC;"
+    )
+    result = engine.execute(query)
+    assert isinstance(result, QueryResult)
+    sources = [row["s"] for row in result.rows]
+    assert sources == sorted(sources, reverse=True)
+    engine.close()
+
+
 def test_order_by_mixed_types_and_missing_values(tmp_path: Path) -> None:
     engine = Engine(base_dir=tmp_path)
     for name, meta in [("a.md", "v = 3"), ("b.md", "v = 'x'"), ("c.md", None), ("d.md", "v = 1")]:
