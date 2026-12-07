@@ -7,6 +7,8 @@
 
 > **A RAG-native SQL query language and rule-based query optimizer engine**: run local hybrid retrieval (Vector + BM25), adaptive reranking, LLM answer generation with citations, and `EXPLAIN ANALYZE` profiling without managing a separate database server.
 
+![RAGSQL Demo](assets/demo.gif)
+
 ---
 
 ## What is RAGSQL?

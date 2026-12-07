@@ -7,6 +7,8 @@
 
 > **RAG 전용 SQL 질의 언어와 규칙 기반 쿼리 옵티마이저 엔진**: 별도 데이터베이스 서버 없이 로컬에서 하이브리드 검색(Vector + BM25), 적응형 리랭킹, 출처 인용이 포함된 LLM 답변 생성, `EXPLAIN ANALYZE` 프로파일링을 실행합니다.
 
+![RAGSQL 데모](assets/demo.gif)
+
 ---
 
 ## RAGSQL이란?
