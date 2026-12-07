@@ -6,7 +6,7 @@ import argparse
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 from ragsql.backends import DuckDBBackend
 from ragsql.engine import (
@@ -21,6 +21,30 @@ from ragsql.engine import (
 )
 from ragsql.parser import ParseError
 from ragsql.planner import PlanError
+from ragsql.providers import OpenAICompatEmbeddingProvider, OpenAICompatLLMProvider
+
+# provider -> (base_url, default embedding model, default LLM model)
+_PROVIDER_DEFAULTS = {
+    "openai": ("https://api.openai.com/v1", "text-embedding-3-small", "gpt-4o-mini"),
+    "ollama": ("http://localhost:11434/v1", "nomic-embed-text", "llama3.2"),
+}
+
+
+def _build_providers(
+    provider: str,
+    embed_model: str | None,
+    llm_model: str | None,
+) -> dict[str, Any]:
+    """Return Engine provider kwargs; `mock` keeps the Engine's offline defaults."""
+    if provider == "mock":
+        return {}
+    base_url, default_embed, default_llm = _PROVIDER_DEFAULTS[provider]
+    return {
+        "embedder": OpenAICompatEmbeddingProvider(
+            base_url=base_url, default_model=embed_model or default_embed
+        ),
+        "llm": OpenAICompatLLMProvider(base_url=base_url, default_model=llm_model or default_llm),
+    }
 
 
 def _truncate(text: str, max_len: int = 60) -> str:
@@ -207,6 +231,12 @@ def main(
         description="RAGSQL: RAG-native SQL query language and optimizer CLI.",
     )
     parser.add_argument(
+        "mode",
+        nargs="?",
+        choices=["mcp"],
+        help="'mcp' runs a local stdio MCP server for AI agents (requires ragsql[mcp]).",
+    )
+    parser.add_argument(
         "--db",
         default=":memory:",
         help="Path to local DuckDB file (default: :memory:).",
@@ -216,6 +246,14 @@ def main(
         action="store_true",
         help="Disable rule-based RAG query optimizer.",
     )
+    parser.add_argument(
+        "--provider",
+        choices=["mock", "openai", "ollama"],
+        default="mock",
+        help="Embedding/LLM provider (default: offline mock). openai reads OPENAI_API_KEY.",
+    )
+    parser.add_argument("--embed-model", help="Override the provider's embedding model.")
+    parser.add_argument("--llm-model", help="Override the provider's LLM model.")
     parser.add_argument(
         "-c",
         "--command",
@@ -236,8 +274,19 @@ def main(
     engine = Engine(
         backend=DuckDBBackend(args.db),
         optimize=not args.no_optimize,
+        **_build_providers(args.provider, args.embed_model, args.llm_model),
     )
     try:
+        if args.mode == "mcp":
+            try:
+                from ragsql.mcp_server import build_server
+            except ModuleNotFoundError as exc:
+                if not (exc.name or "").startswith("mcp"):
+                    raise
+                err_stream.write("MCP support requires: pip install 'ragsql[mcp]'\n")
+                return 1
+            build_server(engine).run("stdio")
+            return 0
         if args.command is not None:
             return run_script(engine, args.command, out_stream, err_stream)
         if args.file is not None:

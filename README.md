@@ -122,6 +122,53 @@ local_engine = Engine(
 
 ---
 
+## MCP Server (Claude Code, Antigravity, Claude Desktop)
+
+RAGSQL ships with a local **stdio MCP server** (`ragsql mcp`) that exposes a single `execute(sql)` tool with embedded syntax documentation so AI agents can ingest, query, and profile RAG collections out of the box (no open network ports).
+
+Install with the optional `mcp` extra:
+
+```bash
+uv sync --extra mcp
+# or: pip install 'ragsql[mcp]'
+```
+
+### Claude Code
+
+```bash
+claude mcp add ragsql -- uv --directory /path/to/new_rag_sql run ragsql mcp --db ./ragsql.duckdb
+```
+
+### Antigravity (`~/.gemini/config/mcp_config.json`) & Claude Desktop
+
+```json
+{
+  "mcpServers": {
+    "ragsql": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/path/to/new_rag_sql",
+        "run",
+        "ragsql",
+        "mcp",
+        "--db",
+        "/path/to/ragsql.duckdb",
+        "--provider",
+        "ollama"
+      ]
+    }
+  }
+}
+```
+
+Supported CLI & MCP flags:
+- `--db <path>`: Persist collections to a local `.duckdb` file (default `:memory:`).
+- `--provider mock|openai|ollama`: Choose offline deterministic mock (default), OpenAI (`OPENAI_API_KEY` env var), or local Ollama (`http://localhost:11434/v1`).
+- `--embed-model <name>` / `--llm-model <name>`: Override default embedding or LLM model names.
+
+---
+
 ## `EXPLAIN ANALYZE` Example
 
 ```sql
