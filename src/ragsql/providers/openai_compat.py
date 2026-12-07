@@ -7,6 +7,10 @@ import os
 import urllib.request
 from collections.abc import Sequence
 from typing import Any
+from urllib.parse import urlparse
+
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 def _post_json(
@@ -25,10 +29,26 @@ def _post_json(
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _checked_base_url(base_url: str) -> str:
+    if urlparse(base_url).scheme not in ("http", "https"):
+        raise ValueError(f"base_url must use http or https, got {base_url!r}")
+    return base_url.rstrip("/")
+
+
+def _resolve_api_key(base_url: str, api_key: str | None) -> str | None:
+    """Explicit key wins; OPENAI_API_KEY is only ever sent to the official OpenAI endpoint."""
+    if api_key is not None:
+        return api_key
+    return os.environ.get("OPENAI_API_KEY") if base_url == OPENAI_BASE_URL else None
+
+
 def _ensure_auth(base_url: str, api_key: str | None) -> None:
-    is_local = "localhost" in base_url or "127.0.0.1" in base_url
+    is_local = urlparse(base_url).hostname in _LOCAL_HOSTS
     if not api_key and not is_local:
-        raise RuntimeError("API key is required (set OPENAI_API_KEY environment variable).")
+        raise RuntimeError(
+            "API key is required (set OPENAI_API_KEY for the OpenAI API, "
+            "or pass api_key= for a custom base_url)."
+        )
 
 
 class OpenAICompatEmbeddingProvider:
@@ -37,13 +57,13 @@ class OpenAICompatEmbeddingProvider:
     def __init__(
         self,
         *,
-        base_url: str = "https://api.openai.com/v1",
+        base_url: str = OPENAI_BASE_URL,
         api_key: str | None = None,
         default_model: str = "text-embedding-3-small",
         timeout: float = 30.0,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self._api_key = api_key if api_key is not None else os.environ.get("OPENAI_API_KEY")
+        self.base_url = _checked_base_url(base_url)
+        self._api_key = _resolve_api_key(self.base_url, api_key)
         self.default_model = default_model
         self.timeout = timeout
 
@@ -73,13 +93,13 @@ class OpenAICompatLLMProvider:
     def __init__(
         self,
         *,
-        base_url: str = "https://api.openai.com/v1",
+        base_url: str = OPENAI_BASE_URL,
         api_key: str | None = None,
         default_model: str = "gpt-4o-mini",
         timeout: float = 60.0,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self._api_key = api_key if api_key is not None else os.environ.get("OPENAI_API_KEY")
+        self.base_url = _checked_base_url(base_url)
+        self._api_key = _resolve_api_key(self.base_url, api_key)
         self.default_model = default_model
         self.timeout = timeout
 

@@ -125,3 +125,39 @@ def test_cli_provider_builder_options() -> None:
     assert ollama_kw["embedder"].default_model == "bge-m3"
     assert ollama_kw["llm"].default_model == "qwen2.5"
 
+
+def test_mcp_returns_full_chunk_content_untruncated(tmp_path: Path) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    long_text = "연차 이월 규정 " + " ".join(f"word{i}" for i in range(60)) + " END_MARKER"
+    assert len(long_text) > 200
+    (docs / "long.md").write_text(long_text, encoding="utf-8")
+    server = build_server(Engine(base_dir=tmp_path))
+
+    _call(server, "INGEST FROM 'docs/*.md' INTO kb")
+    result = _call(server, "SELECT content FROM kb WHERE content KEYWORD MATCH '연차' LIMIT 1")
+    assert not result.is_error
+    assert long_text in _text(result)
+
+    explain = _call(
+        server,
+        "EXPLAIN ANALYZE SELECT content FROM kb WHERE content KEYWORD MATCH '연차' LIMIT 1",
+    )
+    assert long_text in _text(explain)
+
+
+def test_mcp_ingest_outside_root_is_rejected(tmp_path: Path) -> None:
+    (tmp_path / "root").mkdir()
+    (tmp_path / "secret.md").write_text("secret", encoding="utf-8")
+    server = build_server(Engine(base_dir=tmp_path / "root"))
+    for sql in ("INGEST FROM '../secret.md' INTO kb", "INGEST FROM '/etc/hosts' INTO kb"):
+        result = _call(server, sql)
+        assert result.is_error
+        assert "outside the allowed root" in _text(result)
+
+
+def test_execute_description_no_longer_advertises_absolute_paths() -> None:
+    from ragsql.mcp_server import EXECUTE_DESCRIPTION
+
+    assert "absolute paths also work" not in EXECUTE_DESCRIPTION
+    assert "must stay inside" in EXECUTE_DESCRIPTION

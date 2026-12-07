@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import threading
 
-import duckdb
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from ragsql.cli import format_result
+from ragsql.cli import EXPECTED_ERRORS, format_result
 from ragsql.engine import Engine
-from ragsql.parser import ParseError
-from ragsql.planner import PlanError
 
 EXECUTE_DESCRIPTION = """\
 Execute one RAGSQL statement against the local RAG knowledge base and return the result as text.
@@ -20,7 +17,8 @@ RAGSQL is SQL extended for retrieval-augmented generation. One statement per cal
 
 - INGEST FROM '<glob>' INTO <collection> [CHUNK BY (size = 500, overlap = 50)]
   [WITH METADATA (key = 'value', ...)]
-  Relative paths resolve against the server's working directory; absolute paths also work.
+  Paths resolve against the server's working directory and must stay inside it
+  (absolute paths, '..' and symlinks leading outside it are rejected).
 - SELECT <columns | *> FROM <collection> [WHERE <filters> AND <search>] [ORDER BY <col> [DESC]]
   [LIMIT n] [RERANK TOP k]
   Columns: chunk_id, doc_id, source, content, SCORE() [AS alias], or any metadata key.
@@ -40,16 +38,6 @@ SELECT source, content, SCORE() AS score FROM docs
 WHERE content HYBRID MATCH 'vacation carryover' LIMIT 10 RERANK TOP 3
 """
 
-_EXPECTED_ERRORS = (
-    ParseError,
-    PlanError,
-    KeyError,
-    ValueError,
-    OSError,
-    RuntimeError,
-    duckdb.Error,
-)
-
 
 def build_server(engine: Engine) -> MCPServer:
     """Create an MCP server whose `execute` tool runs RAGSQL statements on `engine`."""
@@ -61,9 +49,9 @@ def build_server(engine: Engine) -> MCPServer:
         try:
             with lock:
                 result = engine.execute(sql)
-        except _EXPECTED_ERRORS as exc:
+        except EXPECTED_ERRORS as exc:
             # Surface the message so the agent can read it and fix its query.
             raise ToolError(str(exc)) from exc
-        return format_result(result)
+        return format_result(result, truncate=False)
 
     return server

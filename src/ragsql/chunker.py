@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import hashlib
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -63,10 +64,19 @@ def load_and_chunk(
     size: int = 500,
     overlap: int = 50,
     base_dir: Path | None = None,
+    allow_outside_root: bool = False,
+    max_file_bytes: int = 10 * 1024 * 1024,
 ) -> tuple[int, list[TextChunk]]:
-    """Load UTF-8 files matching a glob pattern and split them into deterministic chunks."""
+    """Load UTF-8 files matching a glob pattern and split them into deterministic chunks.
+
+    Unless `allow_outside_root` is set, every file must resolve (symlinks included) inside
+    `base_dir` (default: the working directory).
+    """
     root = (base_dir or Path.cwd()).resolve()
     search_pattern = pattern if Path(pattern).is_absolute() else str(root / pattern)
+    # Reject absolute / `..` escapes before globbing, so e.g. '/**/*' never walks the filesystem.
+    if not allow_outside_root and not Path(os.path.normpath(search_pattern)).is_relative_to(root):
+        raise ValueError(f"Path {pattern!r} is outside the allowed root directory")
     matched = sorted(p for p in glob.glob(search_pattern, recursive=True) if Path(p).is_file())
     if not matched:
         raise FileNotFoundError(f"No files matched pattern: {pattern!r}")
@@ -74,6 +84,12 @@ def load_and_chunk(
     chunks: list[TextChunk] = []
     for raw_path in matched:
         path = Path(raw_path).resolve()
+        if not allow_outside_root and not path.is_relative_to(root):
+            raise ValueError(f"Path {pattern!r} resolves outside the allowed root directory")
+        if path.stat().st_size > max_file_bytes:
+            raise ValueError(
+                f"File {path.name!r} exceeds the {max_file_bytes}-byte ingest size limit"
+            )
         try:
             display_source = path.relative_to(root).as_posix()
         except ValueError:

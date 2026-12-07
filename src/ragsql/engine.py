@@ -183,6 +183,7 @@ class Engine:
         optimize: bool = True,
         semantic_cache_threshold: float = 0.95,
         base_dir: Path | None = None,
+        allow_outside_root: bool = False,
     ) -> None:
         self.backend: StorageBackend = backend or DuckDBBackend()
         self.embedder: EmbeddingProvider = embedder or MockEmbeddingProvider()
@@ -190,6 +191,7 @@ class Engine:
         self.llm: LLMProvider = llm or MockLLMProvider()
         self.optimize = optimize
         self.base_dir = base_dir
+        self.allow_outside_root = allow_outside_root
         self._cache = _SemanticCache(threshold=semantic_cache_threshold)
 
     def execute(self, sql: str, *, optimize: bool | None = None) -> ExecutionResult:
@@ -264,6 +266,7 @@ class Engine:
             size=plan.chunk_size,
             overlap=plan.chunk_overlap,
             base_dir=self.base_dir,
+            allow_outside_root=self.allow_outside_root,
         )
         if trace is not None:
             trace.append(

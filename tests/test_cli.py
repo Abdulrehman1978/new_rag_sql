@@ -45,3 +45,56 @@ def test_cli_repl_and_error_handling(monkeypatch: pytest.MonkeyPatch) -> None:
     assert rc == 0
     assert "RAGSQL v0.1 Interactive Shell" in out.getvalue()
     assert "Error:" in err.getvalue()
+
+
+def test_split_statements_ignores_quotes_and_semicolons_in_comments() -> None:
+    sql = "-- don't; panic\nSHOW COLLECTIONS; -- it's fine\nSELECT * FROM d WHERE t = 'a--b';"
+    assert split_statements(sql) == [
+        "SHOW COLLECTIONS",
+        "SELECT * FROM d WHERE t = 'a--b'",
+    ]
+
+
+def test_repl_survives_backend_error_and_keeps_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    monkeypatch.chdir(repo_root)
+
+    inp = io.StringIO(
+        "INGEST FROM 'examples/sample_docs/*.md' INTO kb;\n"
+        # numeric literal vs VARCHAR column -> duckdb ConversionException
+        "SELECT chunk_id FROM kb WHERE source = 1 AND content SIMILAR TO 'x';\n"
+        "SHOW COLLECTIONS;\n"
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+    assert main([], inp=inp, out=out, err=err) == 0
+    assert "Error:" in err.getvalue()
+    assert "| kb         | 4      |" in out.getvalue()
+
+
+def test_cli_ingest_outside_root_needs_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "work").mkdir()
+    (tmp_path / "outside.md").write_text("outside", encoding="utf-8")
+    monkeypatch.chdir(tmp_path / "work")
+    cmd = "INGEST FROM '../outside.md' INTO kb"
+
+    err = io.StringIO()
+    assert main(["-c", cmd], out=io.StringIO(), err=err) == 1
+    assert "outside the allowed root" in err.getvalue()
+    out = io.StringIO()
+    assert main(["--allow-outside-root", "-c", cmd], out=out, err=io.StringIO()) == 0
+    assert "Ingested 1 chunk(s)" in out.getvalue()
+
+
+def test_explain_rows_without_input_count_has_no_dangling_arrow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    monkeypatch.chdir(repo_root)
+    out = io.StringIO()
+    assert main(["-f", "examples/demo.sql"], out=out, err=io.StringIO()) == 0
+    output = out.getvalue()
+    assert "-->" not in output
+    assert "[rows: 4 |" in output  # BackendRetrieval step: output count only

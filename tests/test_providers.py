@@ -118,3 +118,102 @@ def test_openai_compat_providers_with_mocked_transport(monkeypatch: pytest.Monke
     assert ans == "최대 5일입니다."
     assert captured[0][0] == "http://localhost:11434/v1/embeddings"
     assert captured[1][0] == "http://localhost:11434/v1/chat/completions"
+
+
+def _root_with_outside_file(tmp_path: Path) -> Path:
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "inside.md").write_text("inside", encoding="utf-8")
+    (tmp_path / "outside.md").write_text("outside secret", encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize("pattern", ["../outside.md", "../*.md", "/etc/hosts", "ABS"])
+def test_load_and_chunk_blocks_paths_outside_root(tmp_path: Path, pattern: str) -> None:
+    root = _root_with_outside_file(tmp_path)
+    if pattern == "ABS":
+        pattern = str(tmp_path / "outside.md")
+    with pytest.raises(ValueError, match="outside the allowed root"):
+        load_and_chunk(pattern, base_dir=root)
+
+
+def test_load_and_chunk_blocks_symlink_escape(tmp_path: Path) -> None:
+    root = _root_with_outside_file(tmp_path)
+    try:
+        (root / "link.md").symlink_to(tmp_path / "outside.md")
+    except OSError:
+        pytest.skip("symlinks not supported on this platform")
+    with pytest.raises(ValueError, match="outside the allowed root"):
+        load_and_chunk("*.md", base_dir=root)
+
+
+def test_load_and_chunk_allow_outside_root_opt_in(tmp_path: Path) -> None:
+    root = _root_with_outside_file(tmp_path)
+    count, chunks = load_and_chunk("../outside.md", base_dir=root, allow_outside_root=True)
+    assert count == 1
+    assert chunks[0].content == "outside secret"
+
+
+def test_load_and_chunk_rejects_oversized_file(tmp_path: Path) -> None:
+    (tmp_path / "big.md").write_text("x" * 11, encoding="utf-8")
+    with pytest.raises(ValueError, match="size limit"):
+        load_and_chunk("big.md", base_dir=tmp_path, max_file_bytes=10)
+    assert load_and_chunk("big.md", base_dir=tmp_path, max_file_bytes=11)[0] == 1
+
+
+def test_engine_ingest_respects_root_flag(tmp_path: Path) -> None:
+    from ragsql import Engine
+
+    root = _root_with_outside_file(tmp_path)
+    with pytest.raises(ValueError, match="outside the allowed root"):
+        Engine(base_dir=root).execute("INGEST FROM '../outside.md' INTO kb")
+    result = Engine(base_dir=root, allow_outside_root=True).execute(
+        "INGEST FROM '../outside.md' INTO kb"
+    )
+    assert result.files_loaded == 1
+
+
+def _capture_post(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
+    sent_keys: list[str | None] = []
+
+    def fake_post_json(
+        url: str, payload: dict[str, Any], *, api_key: str | None = None, timeout: float = 30.0
+    ) -> dict[str, Any]:
+        _ = (url, payload, timeout)
+        sent_keys.append(api_key)
+        return {"data": [{"index": 0, "embedding": [1.0]}]}
+
+    monkeypatch.setattr("ragsql.providers.openai_compat._post_json", fake_post_json)
+    return sent_keys
+
+
+def test_openai_key_only_sent_to_official_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ragsql.cli import _build_providers
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-dummy")
+    sent_keys = _capture_post(monkeypatch)
+
+    _build_providers("ollama", None, None)["embedder"].embed(["x"])
+    OpenAICompatEmbeddingProvider(base_url="http://127.0.0.1:8000/v1").embed(["x"])
+    OpenAICompatEmbeddingProvider().embed(["x"])
+    assert sent_keys == ["", None, "sk-test-dummy"]
+
+    # A custom remote URL must not silently borrow OPENAI_API_KEY.
+    with pytest.raises(RuntimeError, match="API key is required"):
+        OpenAICompatEmbeddingProvider(base_url="https://llm.example.com/v1").embed(["x"])
+
+
+def test_localhost_check_uses_hostname_not_substring(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    _capture_post(monkeypatch)
+    OpenAICompatEmbeddingProvider(base_url="http://[::1]:11434/v1").embed(["x"])
+    with pytest.raises(RuntimeError, match="API key is required"):
+        OpenAICompatEmbeddingProvider(base_url="https://localhost.example.com/v1").embed(["x"])
+
+
+@pytest.mark.parametrize("url", ["file:///etc/passwd", "ftp://example.com/v1", "localhost:11434"])
+def test_provider_rejects_non_http_base_url(url: str) -> None:
+    with pytest.raises(ValueError, match="http or https"):
+        OpenAICompatEmbeddingProvider(base_url=url)
+    with pytest.raises(ValueError, match="http or https"):
+        OpenAICompatLLMProvider(base_url=url)

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, TextIO
+
+import duckdb
 
 from ragsql.backends import DuckDBBackend
 from ragsql.engine import (
@@ -29,6 +32,18 @@ _PROVIDER_DEFAULTS = {
     "ollama": ("http://localhost:11434/v1", "nomic-embed-text", "llama3.2"),
 }
 
+# Errors reported to the user (CLI/REPL) or agent (MCP) instead of crashing the session.
+EXPECTED_ERRORS = (
+    ParseError,
+    PlanError,
+    KeyError,
+    ValueError,
+    TypeError,
+    OSError,
+    RuntimeError,
+    duckdb.Error,
+)
+
 
 def _build_providers(
     provider: str,
@@ -39,11 +54,14 @@ def _build_providers(
     if provider == "mock":
         return {}
     base_url, default_embed, default_llm = _PROVIDER_DEFAULTS[provider]
+    api_key = "" if provider == "ollama" else None  # never forward OPENAI_API_KEY to Ollama
     return {
         "embedder": OpenAICompatEmbeddingProvider(
-            base_url=base_url, default_model=embed_model or default_embed
+            base_url=base_url, api_key=api_key, default_model=embed_model or default_embed
         ),
-        "llm": OpenAICompatLLMProvider(base_url=base_url, default_model=llm_model or default_llm),
+        "llm": OpenAICompatLLMProvider(
+            base_url=base_url, api_key=api_key, default_model=llm_model or default_llm
+        ),
     }
 
 
@@ -69,8 +87,11 @@ def _format_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     return "\n".join([sep, header_line, sep, *body_lines, sep])
 
 
-def format_result(result: ExecutionResult) -> str:
-    """Format any RAGSQL execution result for terminal display."""
+def format_result(result: ExecutionResult, *, truncate: bool = True) -> str:
+    """Format any RAGSQL execution result for display.
+
+    `truncate=False` (used by MCP) returns query rows as JSON with full, unshortened values.
+    """
     if isinstance(result, IngestResult):
         return (
             f"Ingested {result.chunks_inserted} chunk(s) from {result.files_loaded} file(s) "
@@ -87,6 +108,14 @@ def format_result(result: ExecutionResult) -> str:
         return f"Collection '{result.collection}' did not exist."
 
     if isinstance(result, QueryResult):
+        flags: list[str] = []
+        if result.cache_hit:
+            flags.append("cache_hit")
+        if result.rerank_skipped:
+            flags.append("adaptive_rerank_skipped")
+        footer = f"\n({len(result.rows)} rows" + (f", {', '.join(flags)}" if flags else "") + ")"
+        if not truncate:
+            return json.dumps(list(result.rows), ensure_ascii=False, indent=2) + footer
         str_rows: list[list[str]] = []
         for row in result.rows:
             formatted_row: list[str] = []
@@ -99,12 +128,6 @@ def format_result(result: ExecutionResult) -> str:
                 else:
                     formatted_row.append(_truncate(str(val)))
             str_rows.append(formatted_row)
-        flags: list[str] = []
-        if result.cache_hit:
-            flags.append("cache_hit")
-        if result.rerank_skipped:
-            flags.append("adaptive_rerank_skipped")
-        footer = f"\n({len(result.rows)} rows" + (f", {', '.join(flags)}" if flags else "") + ")"
         return _format_table(result.columns, str_rows) + footer
 
     if isinstance(result, AskResult):
@@ -132,10 +155,11 @@ def format_result(result: ExecutionResult) -> str:
         lines.append("Steps:")
         for idx, step in enumerate(result.steps, start=1):
             meta_parts: list[str] = []
-            if step.input_count is not None or step.output_count is not None:
-                in_s = str(step.input_count) if step.input_count is not None else "-"
-                out_s = str(step.output_count) if step.output_count is not None else "-"
-                meta_parts.append(f"rows: {in_s}->{out_s}")
+            if step.output_count is not None:
+                if step.input_count is not None:
+                    meta_parts.append(f"rows: {step.input_count}->{step.output_count}")
+                else:
+                    meta_parts.append(f"rows: {step.output_count}")
             if step.duration_ms is not None:
                 meta_parts.append(f"{step.duration_ms:.3f} ms")
             meta = f" [{' | '.join(meta_parts)}]" if meta_parts else ""
@@ -144,20 +168,24 @@ def format_result(result: ExecutionResult) -> str:
             lines.append(f"Total Time: {result.total_ms:.3f} ms")
         if result.result is not None:
             lines.append("\n--- Result ---")
-            lines.append(format_result(result.result))
+            lines.append(format_result(result.result, truncate=truncate))
         return "\n".join(lines)
 
     return str(result)
 
 
 def split_statements(script: str) -> list[str]:
-    """Split a multi-statement SQL script on semicolons outside single-quoted strings."""
+    """Split a script on semicolons outside single-quoted strings and `--` line comments."""
     statements: list[str] = []
     buf: list[str] = []
     in_quote = False
     i = 0
     while i < len(script):
         ch = script[i]
+        if not in_quote and script.startswith("--", i):
+            end = script.find("\n", i)
+            i = len(script) if end == -1 else end  # drop the comment, keep the newline
+            continue
         if ch == "'":
             buf.append(ch)
             if in_quote and i + 1 < len(script) and script[i + 1] == "'":
@@ -184,7 +212,7 @@ def run_script(engine: Engine, script: str, out: TextIO, err: TextIO) -> int:
         try:
             result = engine.execute(stmt)
             out.write(format_result(result) + "\n")
-        except (ParseError, PlanError, KeyError, FileNotFoundError, ValueError) as exc:
+        except EXPECTED_ERRORS as exc:
             err.write(f"Error: {exc}\n")
             return 1
     return 0
@@ -214,7 +242,7 @@ def run_repl(engine: Engine, inp: TextIO, out: TextIO, err: TextIO) -> int:
                 try:
                     result = engine.execute(stmt)
                     out.write(format_result(result) + "\n")
-                except (ParseError, PlanError, KeyError, FileNotFoundError, ValueError) as exc:
+                except EXPECTED_ERRORS as exc:
                     err.write(f"Error: {exc}\n")
     return 0
 
@@ -252,6 +280,11 @@ def main(
         default="mock",
         help="Embedding/LLM provider (default: offline mock). openai reads OPENAI_API_KEY.",
     )
+    parser.add_argument(
+        "--allow-outside-root",
+        action="store_true",
+        help="Allow INGEST to read files outside the working directory (off by default).",
+    )
     parser.add_argument("--embed-model", help="Override the provider's embedding model.")
     parser.add_argument("--llm-model", help="Override the provider's LLM model.")
     parser.add_argument(
@@ -274,6 +307,7 @@ def main(
     engine = Engine(
         backend=DuckDBBackend(args.db),
         optimize=not args.no_optimize,
+        allow_outside_root=args.allow_outside_root,
         **_build_providers(args.provider, args.embed_model, args.llm_model),
     )
     try:
