@@ -6,12 +6,15 @@ build-backend = "hatchling.build"
 name = "ragsql"
 version = "0.1.0"
 description = "RAG-native SQL query language and rule-based query optimizer engine"
-readme = "docs/spec.md"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "lark>=1.2.2",
     "duckdb>=1.2.0",
 ]
+
+[project.scripts]
+ragsql = "ragsql.cli:main"
 
 [project.optional-dependencies]
 dev = [

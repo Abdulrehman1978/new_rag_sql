@@ -1,0 +1,252 @@
+"""Interactive REPL and command-line interface for RAGSQL."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import TextIO
+
+from ragsql.backends import DuckDBBackend
+from ragsql.engine import (
+    AskResult,
+    CollectionsResult,
+    DropResult,
+    Engine,
+    ExecutionResult,
+    ExplainResult,
+    IngestResult,
+    QueryResult,
+)
+from ragsql.parser import ParseError
+from ragsql.planner import PlanError
+
+
+def _truncate(text: str, max_len: int = 60) -> str:
+    single = " ".join(text.split())
+    return single if len(single) <= max_len else single[: max_len - 3] + "..."
+
+
+def _format_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
+    if not rows:
+        return "(0 rows)"
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+
+    sep = "+-" + "-+-".join("-" * w for w in widths) + "-+"
+    header_line = "| " + " | ".join(h.ljust(w) for h, w in zip(headers, widths, strict=True)) + " |"
+    body_lines = [
+        "| " + " | ".join(c.ljust(w) for c, w in zip(row, widths, strict=True)) + " |"
+        for row in rows
+    ]
+    return "\n".join([sep, header_line, sep, *body_lines, sep])
+
+
+def format_result(result: ExecutionResult) -> str:
+    """Format any RAGSQL execution result for terminal display."""
+    if isinstance(result, IngestResult):
+        return (
+            f"Ingested {result.chunks_inserted} chunk(s) from {result.files_loaded} file(s) "
+            f"into '{result.collection}' (embed_model={result.embed_model})."
+        )
+
+    if isinstance(result, CollectionsResult):
+        rows = [(c.name, str(c.chunk_count)) for c in result.collections]
+        return _format_table(["collection", "chunks"], rows)
+
+    if isinstance(result, DropResult):
+        if result.dropped:
+            return f"Dropped collection '{result.collection}'."
+        return f"Collection '{result.collection}' did not exist."
+
+    if isinstance(result, QueryResult):
+        str_rows: list[list[str]] = []
+        for row in result.rows:
+            formatted_row: list[str] = []
+            for col in result.columns:
+                val = row.get(col)
+                if isinstance(val, float):
+                    formatted_row.append(f"{val:.4f}")
+                elif val is None:
+                    formatted_row.append("NULL")
+                else:
+                    formatted_row.append(_truncate(str(val)))
+            str_rows.append(formatted_row)
+        flags: list[str] = []
+        if result.cache_hit:
+            flags.append("cache_hit")
+        if result.rerank_skipped:
+            flags.append("adaptive_rerank_skipped")
+        footer = f"\n({len(result.rows)} rows" + (f", {', '.join(flags)}" if flags else "") + ")"
+        return _format_table(result.columns, str_rows) + footer
+
+    if isinstance(result, AskResult):
+        lines = [
+            f"Answer ({result.model}" + (", cache_hit" if result.cache_hit else "") + "):",
+            f"  {result.answer}",
+        ]
+        if result.citations:
+            lines.append("\nCitations:")
+            cit_rows = [
+                (c.chunk_id, c.source, f"{c.score:.4f}") for c in result.citations
+            ]
+            lines.append(_format_table(["chunk_id", "source", "score"], cit_rows))
+        return "\n".join(lines)
+
+    if isinstance(result, ExplainResult):
+        mode = "EXPLAIN ANALYZE" if result.analyze else "EXPLAIN"
+        rules = ", ".join(result.applied_rules) if result.applied_rules else "none"
+        lines = [
+            f"=== {mode} (optimizer={'ON' if result.optimized else 'OFF'}) ===",
+            f"Applied Rules: {rules}",
+        ]
+        if result.backend_sql:
+            lines.append(f"Backend SQL:   {result.backend_sql}")
+        lines.append("Steps:")
+        for idx, step in enumerate(result.steps, start=1):
+            meta_parts: list[str] = []
+            if step.input_count is not None or step.output_count is not None:
+                in_s = str(step.input_count) if step.input_count is not None else "-"
+                out_s = str(step.output_count) if step.output_count is not None else "-"
+                meta_parts.append(f"rows: {in_s}->{out_s}")
+            if step.duration_ms is not None:
+                meta_parts.append(f"{step.duration_ms:.3f} ms")
+            meta = f" [{' | '.join(meta_parts)}]" if meta_parts else ""
+            lines.append(f"  {idx}. {step.name}: {step.detail}{meta}")
+        if result.total_ms is not None:
+            lines.append(f"Total Time: {result.total_ms:.3f} ms")
+        if result.result is not None:
+            lines.append("\n--- Result ---")
+            lines.append(format_result(result.result))
+        return "\n".join(lines)
+
+    return str(result)
+
+
+def split_statements(script: str) -> list[str]:
+    """Split a multi-statement SQL script on semicolons outside single-quoted strings."""
+    statements: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    i = 0
+    while i < len(script):
+        ch = script[i]
+        if ch == "'":
+            buf.append(ch)
+            if in_quote and i + 1 < len(script) and script[i + 1] == "'":
+                buf.append("'")
+                i += 2
+                continue
+            in_quote = not in_quote
+        elif ch == ";" and not in_quote:
+            stmt = "".join(buf).strip()
+            if stmt:
+                statements.append(stmt)
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def run_script(engine: Engine, script: str, out: TextIO, err: TextIO) -> int:
+    for stmt in split_statements(script):
+        try:
+            result = engine.execute(stmt)
+            out.write(format_result(result) + "\n")
+        except (ParseError, PlanError, KeyError, FileNotFoundError, ValueError) as exc:
+            err.write(f"Error: {exc}\n")
+            return 1
+    return 0
+
+
+def run_repl(engine: Engine, inp: TextIO, out: TextIO, err: TextIO) -> int:
+    out.write("RAGSQL v0.1 Interactive Shell (type '.exit' to quit)\n")
+    buffer: list[str] = []
+    while True:
+        prompt = "ragsql> " if not buffer else "   ...> "
+        if inp.isatty():
+            out.write(prompt)
+            out.flush()
+        line = inp.readline()
+        if not line:
+            break
+        stripped = line.strip()
+        if not buffer and stripped in (".exit", ".quit", "exit", "quit"):
+            break
+        if not buffer and not stripped:
+            continue
+        buffer.append(line)
+        joined = "".join(buffer)
+        if ";" in joined:
+            buffer = []
+            for stmt in split_statements(joined):
+                try:
+                    result = engine.execute(stmt)
+                    out.write(format_result(result) + "\n")
+                except (ParseError, PlanError, KeyError, FileNotFoundError, ValueError) as exc:
+                    err.write(f"Error: {exc}\n")
+    return 0
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    inp: TextIO | None = None,
+    out: TextIO | None = None,
+    err: TextIO | None = None,
+) -> int:
+    parser = argparse.ArgumentParser(
+        prog="ragsql",
+        description="RAGSQL: RAG-native SQL query language and optimizer CLI.",
+    )
+    parser.add_argument(
+        "--db",
+        default=":memory:",
+        help="Path to local DuckDB file (default: :memory:).",
+    )
+    parser.add_argument(
+        "--no-optimize",
+        action="store_true",
+        help="Disable rule-based RAG query optimizer.",
+    )
+    parser.add_argument(
+        "-c",
+        "--command",
+        help="Execute one or more semicolon-separated RAGSQL statements and exit.",
+    )
+    parser.add_argument(
+        "-f",
+        "--file",
+        type=Path,
+        help="Execute a RAGSQL script file and exit.",
+    )
+    args = parser.parse_args(argv)
+
+    in_stream = inp or sys.stdin
+    out_stream = out or sys.stdout
+    err_stream = err or sys.stderr
+
+    engine = Engine(
+        backend=DuckDBBackend(args.db),
+        optimize=not args.no_optimize,
+    )
+    try:
+        if args.command is not None:
+            return run_script(engine, args.command, out_stream, err_stream)
+        if args.file is not None:
+            script = args.file.read_text(encoding="utf-8")
+            return run_script(engine, script, out_stream, err_stream)
+        return run_repl(engine, in_stream, out_stream, err_stream)
+    finally:
+        engine.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
