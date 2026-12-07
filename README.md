@@ -315,7 +315,7 @@ Each mode runs the 10 distinct queries once on its own fresh engine, so the sema
 
 > **Result**: on cold queries the optimizer is **1.35x faster**; repeated queries are served from the semantic cache **3.82x faster**. Recall@3 and MRR are unchanged on this corpus. This is a synthetic corpus with a mock embedder and reranker, so Recall and latency with real embedding/LLM models will differ (savings grow when a custom remote/GPU reranker or LLM API is plugged in).
 
-Ran it with Ollama or another real model? Please share your numbers in a [GitHub Issue](https://github.com/jinwoo1125/new_rag_sql/issues).
+Ran it with Ollama or another real model? Please share your numbers in the [Community Benchmarks thread (#17)](https://github.com/jinwoo1125/new_rag_sql/issues/17).
 
 ---
 

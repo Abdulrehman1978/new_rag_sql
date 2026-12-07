@@ -315,7 +315,7 @@ uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed
 
 > **결과**: 콜드 질의에서 옵티마이저는 **1.35배 빠르고**, 반복 질의는 시맨틱 캐시 덕분에 **3.82배 빠릅니다**. 이 코퍼스에서 Recall@3과 MRR은 변하지 않았습니다. 합성 코퍼스와 mock 임베더·리랭커 기준이므로 실제 임베딩/LLM 모델에서는 Recall과 지연 시간이 다를 수 있습니다(직접 구현한 원격·GPU 리랭커나 LLM API를 연결하면 절감 효과가 더 커집니다).
 
-Ollama나 다른 실제 모델로 돌려 보셨나요? [GitHub Issue](https://github.com/jinwoo1125/new_rag_sql/issues)로 결과를 공유해 주세요.
+Ollama나 다른 실제 모델로 돌려 보셨나요? [커뮤니티 벤치마크 스레드(#17)](https://github.com/jinwoo1125/new_rag_sql/issues/17)에 댓글로 결과를 공유해 주세요.
 
 ---
 
