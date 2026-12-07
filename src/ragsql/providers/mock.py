@@ -11,19 +11,24 @@ _TOKEN_RE = re.compile(r"[0-9A-Za-z가-힣]+")
 _HANGUL_RE = re.compile(r"[가-힣]")
 
 
-def _extract_features(text: str) -> list[str]:
-    features: list[str] = []
+def _extract_weighted_features(text: str) -> list[tuple[str, float]]:
+    features: list[tuple[str, float]] = []
     for word in _TOKEN_RE.findall(text.lower()):
-        features.append(word)
+        features.append((word, 2.0))
         if len(word) >= 3 and _HANGUL_RE.search(word):
-            features.extend(word[i : i + 2] for i in range(len(word) - 1))
+            for i in range(len(word) - 1):
+                features.append((word[i : i + 2], 1.0))
     return features
+
+
+def _extract_features(text: str) -> list[str]:
+    return [feat for feat, _ in _extract_weighted_features(text)]
 
 
 class MockEmbeddingProvider:
     """Deterministic feature-hashing embedding provider (L2-normalized, Korean/English aware)."""
 
-    def __init__(self, dim: int = 64) -> None:
+    def __init__(self, dim: int = 512) -> None:
         if dim <= 0:
             raise ValueError(f"dim must be > 0, got {dim}")
         self.dim = dim
@@ -38,11 +43,11 @@ class MockEmbeddingProvider:
         vectors: list[tuple[float, ...]] = []
         for text in texts:
             vec = [0.0] * self.dim
-            for feat in _extract_features(text):
+            for feat, weight in _extract_weighted_features(text):
                 digest = hashlib.sha256(feat.encode("utf-8")).digest()
                 idx = int.from_bytes(digest[:4], "little") % self.dim
                 sign = 1.0 if (digest[4] & 1) == 0 else -1.0
-                vec[idx] += sign
+                vec[idx] += sign * weight
             norm = math.sqrt(sum(v * v for v in vec))
             if norm > 0.0:
                 vec = [v / norm for v in vec]
