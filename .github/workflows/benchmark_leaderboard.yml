@@ -1,0 +1,127 @@
+name: Update Benchmark Leaderboard
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: write
+
+jobs:
+  approve-benchmark:
+    if: >-
+      github.event.issue.number == 17 &&
+      (github.event.comment.author_association == 'OWNER' ||
+       github.event.comment.author_association == 'MEMBER') &&
+      startsWith(github.event.comment.body, '/approve')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Parse approved submission and update leaderboard
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.issue.number;
+            const cmdBody = context.payload.comment.body.trim();
+            const matchId = cmdBody.match(/^\/approve(?:\s+(\d+))?$/);
+            if (!matchId) {
+              core.info('Comment does not match /approve [comment_id]. Skipping.');
+              return;
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+
+            let target;
+            if (matchId[1]) {
+              const wantedId = Number(matchId[1]);
+              target = comments.find((c) => c.id === wantedId);
+            } else {
+              // Pick the most recent non-command comment before this /approve comment
+              target = [...comments]
+                .reverse()
+                .find(
+                  (c) =>
+                    c.id < context.payload.comment.id &&
+                    !c.body.trim().startsWith('/approve') &&
+                    c.user.type !== 'Bot'
+                );
+            }
+
+            if (!target) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body: 'Could not find a benchmark submission comment to approve.',
+              });
+              return;
+            }
+
+            const text = target.body;
+            const clean = (s) => s.replace(/\|/g, '/').replace(/\r?\n/g, ' ').trim();
+
+            const modelMatch = text.match(/\*\*Provider\s*\/\s*Model\*\*\s*:\s*(.+)/i);
+            const hwMatch = text.match(/\*\*Hardware\s*\/\s*OS\*\*\s*:\s*(.+)/i);
+            const hybridMatch = text.match(
+              /Hybrid\s*\([^)]+\)\s*\|\s*Recall@3:\s*([0-9.]+)\s*\|\s*MRR:\s*([0-9.]+)/i
+            );
+            const coldMatch = text.match(/Cold-query speedup[^:]*:\s*([0-9.]+x)/i);
+            const warmMatch = text.match(/Semantic-cache speedup[^:]*:\s*([0-9.]+x)/i);
+
+            if (!modelMatch || !hwMatch || !hybridMatch || !coldMatch || !warmMatch) {
+              const missing = [
+                !modelMatch && 'Provider / Model',
+                !hwMatch && 'Hardware / OS',
+                !hybridMatch && 'Hybrid Recall@3 & MRR',
+                !coldMatch && 'Cold-query speedup',
+                !warmMatch && 'Semantic-cache speedup',
+              ].filter(Boolean);
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body: `Failed to parse submission (comment #${target.id}). Missing: ${missing.join(', ')}.`,
+              });
+              return;
+            }
+
+            const row = `| ${clean(modelMatch[1])} | ${clean(hwMatch[1])} | ${hybridMatch[1]} | ${hybridMatch[2]} | ${coldMatch[1]} | ${warmMatch[1]} | @${target.user.login} |`;
+
+            const { data: issue } = await github.rest.issues.get({
+              owner,
+              repo,
+              issue_number,
+            });
+
+            let body = issue.body || '';
+            const placeholder = '| *(waiting for first community submission!)* | | | | | | |';
+            if (body.includes(placeholder)) {
+              body = body.replace(placeholder, row);
+            } else {
+              body = `${body.trimEnd()}\n${row}\n`;
+            }
+
+            await github.rest.issues.update({
+              owner,
+              repo,
+              issue_number,
+              body,
+            });
+
+            await github.rest.reactions.createForIssueComment({
+              owner,
+              repo,
+              comment_id: target.id,
+              content: 'rocket',
+            });
+            await github.rest.reactions.createForIssueComment({
+              owner,
+              repo,
+              comment_id: context.payload.comment.id,
+              content: '+1',
+            });
