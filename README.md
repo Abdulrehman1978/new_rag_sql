@@ -18,8 +18,10 @@ Relational databases are fast and easy to reason about because developers declar
 - **One Declarative Language for RAG**: Express document ingestion (`INGEST`), hybrid retrieval (`SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH`), reranking (`RERANK TOP K`), LLM generation (`ASK ... WITH CITATIONS`), and profiling (`EXPLAIN ANALYZE`) in clean SQL syntax.
 - **Built-in Rule-Based Query Optimizer (`optimize=True/False`)**:
   1. **Metadata Pre-Filter Pushdown**: pushes metadata filters into DuckDB *before* vector/BM25 scoring (`prefilter` vs `postfilter`). Both modes return identical rows and scores; only where the filter runs differs.
-  2. **Semantic Cache Lookup**: serves repeated or semantically equivalent `SIMILAR TO` / `HYBRID MATCH` queries from cache (cosine similarity >= 0.95). `KEYWORD MATCH` hits only on the exact query (case- and whitespace-normalized). The cache is LRU-bounded (256 entries) and invalidated on `INGEST` / `DROP`.
+  2. **Semantic Cache Lookup**: serves repeated or semantically equivalent `SIMILAR TO` queries from cache (cosine similarity >= 0.95). `KEYWORD MATCH` and `HYBRID MATCH` hit only on the exact query (case- and whitespace-normalized), because near-identical embeddings can still differ in keywords (e.g. `2025` vs `2026`). The cache is LRU-bounded (256 entries) and invalidated on `INGEST` / `DROP`.
   3. **Adaptive Reranking**: skips reranking when the top-1 candidate already leads the runner-up by a relative gap of at least 15% (`(s1 - s2) / s1 >= 0.15`), independent of the score scale.
+
+> **Reranker in v0.1**: the built-in reranker is the local, lexical-overlap `MockRerankerProvider`, also with `--provider openai|ollama` (the `RERANK BY '<model>'` name is not used by it). To use a real remote or GPU reranker, implement the `RerankerProvider` interface and pass it as `Engine(reranker=...)` (see [Using Your Own Reranker](#using-your-own-reranker)).
   4. **Candidate Pruning**: automatically selects a first-stage candidate fetch limit (`max(top_k * 4, 20)`) when `LIMIT` is omitted.
 - **Zero Server Setup**: Runs embedded on **DuckDB** (`:memory:` or a single local `.duckdb` file), with deterministic offline Mock providers for instant testing and zero-dependency OpenAI/Ollama-compatible HTTP providers for real models.
 - **Multilingual Tokenization**: Built-in Unicode + Hangul bigram BM25 and feature hashing work cleanly across both English and Korean corpora.
@@ -146,6 +148,25 @@ local_engine = Engine(
         default_model="llama3.2",
     ),
 )
+```
+
+### Using Your Own Reranker
+
+Any object with this `rerank` method works as a `RerankerProvider`:
+
+```python
+from ragsql import Engine
+
+
+class MyReranker:  # implements ragsql.providers.RerankerProvider
+    def rerank(self, query, documents, *, top_k, model=None):
+        # Call your reranker here; return (document index, score) pairs, best first.
+        scores = [float(len(set(query) & set(doc))) for doc in documents]
+        ranked = sorted(enumerate(scores), key=lambda item: -item[1])
+        return ranked[:top_k]
+
+
+engine = Engine(reranker=MyReranker())
 ```
 
 ### File Access Policy
@@ -292,7 +313,7 @@ Each mode runs the 10 distinct queries once on its own fresh engine, so the sema
 | Pass 1 (cold) | 1.00 | 1.00 | 1.58 ms | 1.70 ms | 0 | 10 |
 | Pass 2 (warm) | 1.00 | 1.00 | **0.41 ms** | 0.43 ms | 10 | 0 |
 
-> **Result**: on cold queries the optimizer is **1.35x faster**; repeated queries are served from the semantic cache **3.82x faster**. Recall@3 and MRR are unchanged on this corpus. This is a synthetic corpus with a mock embedder and reranker, so Recall and latency with real embedding/LLM models will differ (savings grow with remote or GPU rerankers and LLM APIs).
+> **Result**: on cold queries the optimizer is **1.35x faster**; repeated queries are served from the semantic cache **3.82x faster**. Recall@3 and MRR are unchanged on this corpus. This is a synthetic corpus with a mock embedder and reranker, so Recall and latency with real embedding/LLM models will differ (savings grow when a custom remote/GPU reranker or LLM API is plugged in).
 
 Ran it with Ollama or another real model? Please share your numbers in a [GitHub Issue](https://github.com/jinwoo1125/new_rag_sql/issues).
 

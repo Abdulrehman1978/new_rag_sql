@@ -117,7 +117,7 @@ def build_plan(stmt: Statement, *, optimize: bool = True) -> Plan:
         case ShowCollectionsStatement():
             return ShowCollectionsPlan()
         case DropCollectionStatement():
-            return DropCollectionPlan(collection=stmt.collection)
+            return DropCollectionPlan(collection=stmt.collection.lower())
     raise PlanError(f"Unsupported statement: {type(stmt).__name__}")
 
 
@@ -136,7 +136,7 @@ def _plan_ingest(stmt: IngestStatement) -> IngestPlan:
         raise PlanError(f"CHUNK BY overlap must satisfy 0 <= overlap < size, got {overlap}")
     return IngestPlan(
         source=stmt.source,
-        collection=stmt.collection,
+        collection=stmt.collection.lower(),
         chunk_size=size,
         chunk_overlap=overlap,
         embed_model=stmt.embed_model,
@@ -189,7 +189,8 @@ def _plan_select(stmt: SelectStatement, optimize: bool) -> SelectPlan:
             candidate_limit = max(rerank.top_k * 10, 100)
 
     return SelectPlan(
-        collection=stmt.collection,
+        # DuckDB table names are case-insensitive, so `Docs` and `docs` are one collection.
+        collection=stmt.collection.lower(),
         projections=stmt.projections,
         metadata_filter=metadata_filter,
         search=search,

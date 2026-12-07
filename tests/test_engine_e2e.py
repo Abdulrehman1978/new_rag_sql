@@ -414,3 +414,59 @@ def test_adaptive_rerank_decision_ignores_order_by(tmp_path: Path) -> None:
     assert plain.rerank_skipped is False  # a and b are near-ties -> rerank
     assert ordered.rerank_skipped is plain.rerank_skipped
     engine.close()
+
+
+def test_collection_names_are_case_insensitive(tmp_path: Path) -> None:
+    _create_sample_docs(tmp_path)
+    engine = Engine(base_dir=tmp_path)
+    engine.execute("INGEST FROM 'sample_docs/hr_leave.md' INTO Docs;")
+    engine.execute("INGEST FROM 'sample_docs/remote_work.md' INTO docs;")
+
+    show = engine.execute("SHOW COLLECTIONS;")
+    assert isinstance(show, CollectionsResult)
+    assert [(c.name, c.chunk_count) for c in show.collections] == [("docs", 2)]
+
+    sql = "SELECT source FROM DOCS WHERE content SIMILAR TO '재택근무';"
+    first = engine.execute(sql)
+    assert isinstance(first, QueryResult) and len(first.rows) == 2
+    engine.execute("INGEST FROM 'sample_docs/expense.md' INTO docs;")  # invalidates DOCS too
+    again = engine.execute(sql)
+    assert isinstance(again, QueryResult) and again.cache_hit is False and len(again.rows) == 3
+
+    dropped = engine.execute("DROP COLLECTION Docs;")
+    assert isinstance(dropped, DropResult) and dropped.dropped is True
+    show = engine.execute("SHOW COLLECTIONS;")
+    assert isinstance(show, CollectionsResult) and show.collections == ()
+    with pytest.raises(KeyError, match="does not exist"):
+        engine.execute("SELECT source FROM docs;")
+    engine.close()
+
+
+def test_hybrid_cache_hits_only_on_exact_query(tmp_path: Path) -> None:
+    engine = Engine(base_dir=tmp_path)
+    # Long shared text: the two queries' embeddings are > 0.95 cosine-similar.
+    shared = (
+        "사내 연차 이월 규정 안내 문서 최대 일수 정리 공지 사항 "
+        "휴가 신청 절차 승인 팀장 보고 기한 서류 제출 확인"
+    )
+    for year in (2025, 2026):
+        (tmp_path / f"y{year}.md").write_text(f"{shared} {year} 기준", encoding="utf-8")
+    engine.execute("INGEST FROM '*.md' INTO d;")
+
+    def top(year: int, optimize: bool) -> QueryResult:
+        sql = f"SELECT source FROM d WHERE content HYBRID MATCH '{shared} {year}' LIMIT 1;"
+        res = engine.execute(sql, optimize=optimize)
+        assert isinstance(res, QueryResult)
+        return res
+
+    on = [top(2025, True), top(2026, True)]
+    off = [top(2025, False), top(2026, False)]
+    assert on[1].cache_hit is False
+    assert [r.rows for r in on] == [r.rows for r in off]
+    assert [r.rows[0]["source"] for r in on] == ["y2025.md", "y2026.md"]
+    assert top(2026, True).cache_hit is True  # identical query still hits
+
+    explain = engine.execute(f"EXPLAIN SELECT * FROM d WHERE content HYBRID MATCH '{shared}';")
+    assert isinstance(explain, ExplainResult)
+    assert "exact query match" in [s.detail for s in explain.steps]
+    engine.close()

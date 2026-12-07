@@ -364,10 +364,12 @@ class Engine:
                 )
 
         scope_key = _select_cache_scope(plan)
-        # KEYWORD MATCH has no embedding: its scope holds the query, so only exact matches hit.
+        # Only SIMILAR TO matches by embedding similarity. KEYWORD/HYBRID scopes hold the
+        # normalized query and are looked up with embedding=None: exact matches only.
+        cache_embedding = query_embedding if plan.search and plan.search.kind == "similar" else None
         if plan.use_semantic_cache:
             t_cache = time.perf_counter()
-            cached = self._cache.lookup(scope_key, query_embedding)
+            cached = self._cache.lookup(scope_key, cache_embedding)
             if cached is not None:
                 cached_result, cached_hits = cached
                 if trace is not None:
@@ -449,7 +451,7 @@ class Engine:
             rerank_skipped=rerank_skipped,
         )
         if plan.use_semantic_cache:
-            self._cache.put(plan.collection, scope_key, query_embedding, (result, list(hits)))
+            self._cache.put(plan.collection, scope_key, cache_embedding, (result, list(hits)))
         return result, hits
 
     def _apply_rerank(
@@ -672,9 +674,9 @@ def _select_cache_scope(plan: SelectPlan) -> str:
             plan.collection,
             plan.metadata_filter,
             search.kind if search else None,
-            # Embedding similarity is meaningless for keywords: '2025' vs '2026' are near-equal
-            # vectors but disjoint BM25 terms, so keyword results are cached by exact query.
-            _normalize_query(search.query) if search and search.kind == "keyword" else None,
+            # '2025' vs '2026' are near-equal vectors but disjoint BM25 terms, so anything
+            # BM25-scored (KEYWORD, HYBRID) is cached by exact normalized query.
+            _normalize_query(search.query) if search and search.kind != "similar" else None,
             plan.vector_weight,
             plan.bm25_weight,
             plan.candidate_limit,
@@ -769,7 +771,7 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
         if plan.search is not None and plan.search.kind in ("similar", "hybrid"):
             steps.append(ExplainStep(name="EmbedQuery", detail=f"kind={plan.search.kind}"))
         if plan.use_semantic_cache:
-            exact = plan.search is not None and plan.search.kind == "keyword"
+            exact = plan.search is not None and plan.search.kind != "similar"
             detail = "exact query match" if exact else "cosine >= threshold"
             steps.append(ExplainStep(name="SemanticCacheLookup", detail=detail))
         mode = plan.filter_mode or "none"

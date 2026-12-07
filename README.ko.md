@@ -18,8 +18,10 @@
 - **RAG를 위한 하나의 선언형 언어**: 문서 적재(`INGEST`), 하이브리드 검색(`SIMILAR TO`, `KEYWORD MATCH`, `HYBRID MATCH`), 리랭킹(`RERANK TOP K`), LLM 생성(`ASK ... WITH CITATIONS`), 프로파일링(`EXPLAIN ANALYZE`)을 깔끔한 SQL 문법으로 표현합니다.
 - **내장 규칙 기반 쿼리 옵티마이저 (`optimize=True/False`)**:
   1. **메타데이터 Pre-Filter Pushdown**: 벡터/BM25 점수 계산 *전에* 메타데이터 필터를 DuckDB로 내려보냅니다(`prefilter` vs `postfilter`). 두 모드는 같은 행과 점수를 반환하며, 필터가 실행되는 위치만 다릅니다.
-  2. **시맨틱 캐시 조회**: 반복되거나 의미상 같은 `SIMILAR TO` / `HYBRID MATCH` 질의를 캐시에서 바로 돌려줍니다(코사인 유사도 >= 0.95). `KEYWORD MATCH`는 검색어가 정확히 같을 때만(대소문자·공백 정규화 후) 캐시가 적중합니다. 캐시는 LRU로 256개까지 유지되며 `INGEST` / `DROP` 시 자동으로 무효화됩니다.
+  2. **시맨틱 캐시 조회**: 반복되거나 의미상 같은 `SIMILAR TO` 질의를 캐시에서 바로 돌려줍니다(코사인 유사도 >= 0.95). `KEYWORD MATCH`와 `HYBRID MATCH`는 검색어가 정확히 같을 때만(대소문자·공백 정규화 후) 캐시가 적중합니다. 임베딩이 거의 같아도 키워드는 다를 수 있기 때문입니다(예: `2025`와 `2026`). 캐시는 LRU로 256개까지 유지되며 `INGEST` / `DROP` 시 자동으로 무효화됩니다.
   3. **적응형 리랭킹**: 1위 후보가 2위보다 상대 격차 15% 이상(`(s1 - s2) / s1 >= 0.15`) 앞서면 점수 스케일과 상관없이 리랭킹을 생략합니다.
+
+> **v0.1의 리랭커**: 기본 내장 리랭커는 로컬 어휘 기반 `MockRerankerProvider`이며, `--provider openai|ollama`에서도 마찬가지입니다(`RERANK BY '<model>'`의 모델 이름은 사용하지 않습니다). 실제 원격/GPU 리랭커를 쓰려면 `RerankerProvider` 인터페이스를 구현해 `Engine(reranker=...)`로 연결하세요([직접 만든 리랭커 연결](#직접-만든-리랭커-연결) 참고).
   4. **후보군 가지치기**: `LIMIT`이 생략되면 1차 후보 추출 개수(`max(top_k * 4, 20)`)를 자동으로 정합니다.
 - **서버 설정 불필요**: **DuckDB**(`:memory:` 또는 로컬 `.duckdb` 파일 하나) 위에서 내장 실행되며, 즉시 테스트할 수 있는 결정적 오프라인 Mock 프로바이더와 실제 모델용 의존성 없는 OpenAI/Ollama 호환 HTTP 프로바이더를 제공합니다.
 - **다국어 토큰화**: Unicode + 한글 바이그램 BM25와 feature hashing이 영어와 한국어 코퍼스 모두에서 잘 동작합니다.
@@ -146,6 +148,25 @@ local_engine = Engine(
         default_model="llama3.2",
     ),
 )
+```
+
+### 직접 만든 리랭커 연결
+
+아래 `rerank` 메서드만 있으면 어떤 객체든 `RerankerProvider`로 쓸 수 있습니다.
+
+```python
+from ragsql import Engine
+
+
+class MyReranker:  # implements ragsql.providers.RerankerProvider
+    def rerank(self, query, documents, *, top_k, model=None):
+        # Call your reranker here; return (document index, score) pairs, best first.
+        scores = [float(len(set(query) & set(doc))) for doc in documents]
+        ranked = sorted(enumerate(scores), key=lambda item: -item[1])
+        return ranked[:top_k]
+
+
+engine = Engine(reranker=MyReranker())
 ```
 
 ### 파일 접근 정책
@@ -292,7 +313,7 @@ uv run python benchmarks/run_eval.py --provider ollama --embed-model nomic-embed
 | Pass 1 (cold) | 1.00 | 1.00 | 1.58 ms | 1.70 ms | 0 | 10 |
 | Pass 2 (warm) | 1.00 | 1.00 | **0.41 ms** | 0.43 ms | 10 | 0 |
 
-> **결과**: 콜드 질의에서 옵티마이저는 **1.35배 빠르고**, 반복 질의는 시맨틱 캐시 덕분에 **3.82배 빠릅니다**. 이 코퍼스에서 Recall@3과 MRR은 변하지 않았습니다. 합성 코퍼스와 mock 임베더·리랭커 기준이므로 실제 임베딩/LLM 모델에서는 Recall과 지연 시간이 다를 수 있습니다(원격·GPU 리랭커나 LLM API를 쓰면 절감 효과가 더 커집니다).
+> **결과**: 콜드 질의에서 옵티마이저는 **1.35배 빠르고**, 반복 질의는 시맨틱 캐시 덕분에 **3.82배 빠릅니다**. 이 코퍼스에서 Recall@3과 MRR은 변하지 않았습니다. 합성 코퍼스와 mock 임베더·리랭커 기준이므로 실제 임베딩/LLM 모델에서는 Recall과 지연 시간이 다를 수 있습니다(직접 구현한 원격·GPU 리랭커나 LLM API를 연결하면 절감 효과가 더 커집니다).
 
 Ollama나 다른 실제 모델로 돌려 보셨나요? [GitHub Issue](https://github.com/jinwoo1125/new_rag_sql/issues)로 결과를 공유해 주세요.
 

@@ -228,3 +228,28 @@ def test_same_file_name_outside_root_gets_distinct_doc_ids(tmp_path: Path) -> No
     _, chunks = load_and_chunk("../*/readme.md", base_dir=root, allow_outside_root=True)
     assert len({c.doc_id for c in chunks}) == 2
     assert [c.source for c in chunks] == ["readme.md", "readme.md"]  # no absolute path stored
+
+
+def test_embedding_requests_are_batched(monkeypatch: pytest.MonkeyPatch) -> None:
+    sizes: list[int] = []
+
+    def fake_post_json(
+        url: str, payload: dict[str, Any], *, api_key: str | None = None, timeout: float = 30.0
+    ) -> dict[str, Any]:
+        _ = (url, api_key, timeout)
+        batch = payload["input"]
+        sizes.append(len(batch))
+        data = [{"index": i, "embedding": [float(t)]} for i, t in enumerate(batch)]
+        return {"data": list(reversed(data))}  # API may return items out of order
+
+    monkeypatch.setattr("ragsql.providers.openai_compat._post_json", fake_post_json)
+    embedder = OpenAICompatEmbeddingProvider(base_url="http://localhost:11434/v1")
+    texts = [str(i) for i in range(150)]
+
+    assert embedder.embed(texts) == [(float(i),) for i in range(150)]
+    assert sizes == [64, 64, 22]
+    sizes.clear()
+    assert embedder.embed(texts[:10], batch_size=4) == [(float(i),) for i in range(10)]
+    assert sizes == [4, 4, 2]
+    with pytest.raises(ValueError, match="batch_size"):
+        embedder.embed(texts, batch_size=0)

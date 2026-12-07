@@ -72,19 +72,29 @@ class OpenAICompatEmbeddingProvider:
         texts: Sequence[str],
         *,
         model: str | None = None,
+        batch_size: int = 64,
     ) -> list[tuple[float, ...]]:
+        """Embed texts in requests of at most `batch_size` inputs (APIs cap inputs per call)."""
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be > 0, got {batch_size}")
         if not texts:
             return []
         _ensure_auth(self.base_url, self._api_key)
-        body = {"model": model or self.default_model, "input": list(texts)}
-        resp = _post_json(
-            f"{self.base_url}/embeddings",
-            body,
-            api_key=self._api_key,
-            timeout=self.timeout,
-        )
-        items = sorted(resp["data"], key=lambda item: item["index"])
-        return [tuple(float(v) for v in item["embedding"]) for item in items]
+        vectors: list[tuple[float, ...]] = []
+        for start in range(0, len(texts), batch_size):
+            body = {
+                "model": model or self.default_model,
+                "input": list(texts[start : start + batch_size]),
+            }
+            resp = _post_json(
+                f"{self.base_url}/embeddings",
+                body,
+                api_key=self._api_key,
+                timeout=self.timeout,
+            )
+            items = sorted(resp["data"], key=lambda item: item["index"])
+            vectors.extend(tuple(float(v) for v in item["embedding"]) for item in items)
+        return vectors
 
 
 class OpenAICompatLLMProvider:
