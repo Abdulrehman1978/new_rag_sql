@@ -242,6 +242,11 @@ def _split_where(where: Predicate | None) -> tuple[Predicate | None, RagPredicat
         else:
             filters.append(pred)
 
+    if search is not None and search.column != "content":
+        raise PlanError(
+            f"RAG search predicates only support the 'content' column, got {search.column!r}"
+        )
+
     if not filters:
         return None, search
     if len(filters) == 1:

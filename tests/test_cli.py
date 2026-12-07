@@ -1,8 +1,10 @@
 import io
 from pathlib import Path
 
+import duckdb
 import pytest
 
+from ragsql.backends import DuckDBBackend
 from ragsql.cli import main, split_statements
 
 
@@ -59,10 +61,13 @@ def test_repl_survives_backend_error_and_keeps_data(monkeypatch: pytest.MonkeyPa
     repo_root = Path(__file__).resolve().parent.parent
     monkeypatch.chdir(repo_root)
 
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise duckdb.ConversionException("simulated backend failure")
+
+    monkeypatch.setattr(DuckDBBackend, "query", boom)
     inp = io.StringIO(
         "INGEST FROM 'examples/sample_docs/*.md' INTO kb;\n"
-        # numeric literal vs VARCHAR column -> duckdb ConversionException
-        "SELECT chunk_id FROM kb WHERE source = 1 AND content SIMILAR TO 'x';\n"
+        "SELECT chunk_id FROM kb WHERE content SIMILAR TO 'x';\n"
         "SHOW COLLECTIONS;\n"
     )
     out = io.StringIO()

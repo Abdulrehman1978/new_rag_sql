@@ -217,3 +217,14 @@ def test_provider_rejects_non_http_base_url(url: str) -> None:
         OpenAICompatEmbeddingProvider(base_url=url)
     with pytest.raises(ValueError, match="http or https"):
         OpenAICompatLLMProvider(base_url=url)
+
+
+def test_same_file_name_outside_root_gets_distinct_doc_ids(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    for folder in ("a", "b"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "readme.md").write_text(f"{folder} 문서", encoding="utf-8")
+    _, chunks = load_and_chunk("../*/readme.md", base_dir=root, allow_outside_root=True)
+    assert len({c.doc_id for c in chunks}) == 2
+    assert [c.source for c in chunks] == ["readme.md", "readme.md"]  # no absolute path stored

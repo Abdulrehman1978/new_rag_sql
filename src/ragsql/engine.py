@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any, TypeAlias
 
 from ragsql.ast import ColumnExpr, ScoreExpr
 from ragsql.backends import ChunkRecord, CollectionInfo, DuckDBBackend, SearchHit, StorageBackend
+from ragsql.backends.base import order_hits
 from ragsql.chunker import load_and_chunk
 from ragsql.parser import parse
 from ragsql.planner import (
@@ -123,48 +125,57 @@ def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
 @dataclass
 class _CacheEntry:
     collection: str
-    scope_key: str
-    embedding: tuple[float, ...]
     value: Any
 
 
 class _SemanticCache:
-    """Simple in-memory cosine-similarity cache scoped by query signature."""
+    """In-memory LRU cache scoped by query signature.
 
-    def __init__(self, threshold: float = 0.95) -> None:
+    With an embedding, a lookup hits the most similar entry (cosine >= threshold) in
+    the same scope; with ``embedding=None`` only an exact scope match hits.
+    """
+
+    def __init__(self, threshold: float = 0.95, max_size: int = 256) -> None:
         self.threshold = threshold
-        self._entries: list[_CacheEntry] = []
+        self.max_size = max_size
+        self._entries: OrderedDict[tuple[str, tuple[float, ...] | None], _CacheEntry] = (
+            OrderedDict()
+        )
 
-    def lookup(self, scope_key: str, embedding: Sequence[float]) -> Any | None:
-        best_sim = -1.0
-        best_val: Any | None = None
-        for entry in self._entries:
-            if entry.scope_key != scope_key:
-                continue
-            sim = _cosine_similarity(entry.embedding, embedding)
-            if sim >= self.threshold and sim > best_sim:
-                best_sim = sim
-                best_val = entry.value
-        return best_val
+    def lookup(self, scope_key: str, embedding: Sequence[float] | None) -> Any | None:
+        if embedding is None:
+            best_key: tuple[str, tuple[float, ...] | None] | None = (scope_key, None)
+            if best_key not in self._entries:
+                return None
+        else:
+            best_key, best_sim = None, -1.0
+            for key in self._entries:
+                if key[0] != scope_key or key[1] is None:
+                    continue
+                sim = _cosine_similarity(key[1], embedding)
+                if sim >= self.threshold and sim > best_sim:
+                    best_key, best_sim = key, sim
+            if best_key is None:
+                return None
+        self._entries.move_to_end(best_key)
+        return self._entries[best_key].value
 
     def put(
         self,
         collection: str,
         scope_key: str,
-        embedding: Sequence[float],
+        embedding: Sequence[float] | None,
         value: Any,
     ) -> None:
-        self._entries.append(
-            _CacheEntry(
-                collection=collection,
-                scope_key=scope_key,
-                embedding=tuple(embedding),
-                value=value,
-            )
-        )
+        key = (scope_key, None if embedding is None else tuple(embedding))
+        self._entries[key] = _CacheEntry(collection=collection, value=value)
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.max_size:
+            self._entries.popitem(last=False)
 
     def invalidate_collection(self, collection: str) -> None:
-        self._entries = [e for e in self._entries if e.collection != collection]
+        for key in [k for k, e in self._entries.items() if e.collection == collection]:
+            del self._entries[key]
 
 
 # --- Engine ---
@@ -281,11 +292,10 @@ class Engine:
             )
 
         t1 = time.perf_counter()
-        embed_model = plan.embed_model or "default"
-        vectors = self.embedder.embed(
-            [c.content for c in text_chunks],
-            model=plan.embed_model,
-        )
+        # Omitted EMBED USING reuses the collection's model; a different one is rejected on upsert.
+        model = plan.embed_model or self.backend.collection_embed_model(plan.collection)
+        embed_model = model or "default"
+        vectors = self.embedder.embed([c.content for c in text_chunks], model=model)
         if trace is not None:
             trace.append(
                 ExplainStep(
@@ -309,7 +319,7 @@ class Engine:
             )
             for chunk, vec in zip(text_chunks, vectors, strict=True)
         ]
-        inserted = self.backend.upsert_chunks(plan.collection, records)
+        inserted = self.backend.upsert_chunks(plan.collection, records, embed_model=model)
         self._cache.invalidate_collection(plan.collection)
         if trace is not None:
             trace.append(
@@ -336,11 +346,12 @@ class Engine:
         trace: list[ExplainStep] | None,
     ) -> tuple[QueryResult, list[SearchHit]]:
         query_embedding: tuple[float, ...] | None = None
-        if plan.search is not None and (
-            plan.search.kind in ("similar", "hybrid") or plan.use_semantic_cache
-        ):
+        if plan.search is not None and plan.search.kind in ("similar", "hybrid"):
             t0 = time.perf_counter()
-            query_embedding = self.embedder.embed([plan.search.query])[0]
+            query_embedding = self.embedder.embed(
+                [plan.search.query],
+                model=self.backend.collection_embed_model(plan.collection),
+            )[0]
             if trace is not None:
                 trace.append(
                     ExplainStep(
@@ -353,7 +364,8 @@ class Engine:
                 )
 
         scope_key = _select_cache_scope(plan)
-        if plan.use_semantic_cache and query_embedding is not None:
+        # KEYWORD MATCH has no embedding: its scope holds the query, so only exact matches hit.
+        if plan.use_semantic_cache:
             t_cache = time.perf_counter()
             cached = self._cache.lookup(scope_key, query_embedding)
             if cached is not None:
@@ -403,6 +415,19 @@ class Engine:
         rerank_skipped = False
         if plan.rerank is not None and plan.search is not None:
             hits, rerank_skipped = self._apply_rerank(plan, hits, trace=trace)
+        if plan.order_by is not None:
+            t_order = time.perf_counter()
+            hits = order_hits(plan, hits)
+            if trace is not None:
+                trace.append(
+                    ExplainStep(
+                        name="OrderBy",
+                        detail=_order_by_detail(plan),
+                        duration_ms=_elapsed_ms(t_order),
+                        input_count=len(hits),
+                        output_count=len(hits),
+                    )
+                )
 
         t_proj = time.perf_counter()
         columns, rows = _project_hits(plan, hits)
@@ -423,7 +448,7 @@ class Engine:
             cache_hit=False,
             rerank_skipped=rerank_skipped,
         )
-        if plan.use_semantic_cache and query_embedding is not None:
+        if plan.use_semantic_cache:
             self._cache.put(plan.collection, scope_key, query_embedding, (result, list(hits)))
         return result, hits
 
@@ -454,14 +479,17 @@ class Engine:
             return sliced, True
 
         if plan.adaptive_rerank and plan.adaptive_rerank_margin is not None:
-            margin = hits[0].score - hits[1].score
-            if margin >= plan.adaptive_rerank_margin:
+            # hits arrive sorted by retrieval score (ORDER BY runs after rerank). The gap is
+            # relative to the top score so BM25, cosine and hybrid scales behave the same.
+            s0, s1 = hits[0].score, hits[1].score
+            gap = (s0 - s1) / max(abs(s0), 1e-9)
+            if s0 > 0 and gap >= plan.adaptive_rerank_margin:
                 sliced = hits[:top_k]
                 if trace is not None:
                     trace.append(
                         ExplainStep(
                             name="AdaptiveRerank",
-                            detail=f"skipped (top-1 margin {margin:.3f} >= "
+                            detail=f"skipped (top-1 relative gap {gap:.3f} >= "
                             f"{plan.adaptive_rerank_margin:.2f})",
                             duration_ms=_elapsed_ms(t0),
                             input_count=in_count,
@@ -512,7 +540,10 @@ class Engine:
 
         if plan.use_semantic_cache:
             t_emb = time.perf_counter()
-            ask_embedding = self.embedder.embed([plan.question])[0]
+            ask_embedding = self.embedder.embed(
+                [plan.question],
+                model=self.backend.collection_embed_model(plan.context.collection),
+            )[0]
             cached: AskResult | None = self._cache.lookup(ask_scope, ask_embedding)
             if cached is not None:
                 if trace is not None:
@@ -621,13 +652,29 @@ def _elapsed_ms(start: float) -> float:
     return round((time.perf_counter() - start) * 1000.0, 3)
 
 
+def _normalize_query(query: str) -> str:
+    # Case and whitespace never change BM25 tokens (the tokenizer lowercases).
+    return " ".join(query.lower().split())
+
+
+def _order_by_detail(plan: SelectPlan) -> str:
+    assert plan.order_by is not None
+    expr = plan.order_by.expr
+    name = "SCORE()" if isinstance(expr, ScoreExpr) else expr.name
+    return f"{name} {plan.order_by.direction}"
+
+
 def _select_cache_scope(plan: SelectPlan) -> str:
+    search = plan.search
     return repr(
         (
             "select",
             plan.collection,
             plan.metadata_filter,
-            plan.search.kind if plan.search else None,
+            search.kind if search else None,
+            # Embedding similarity is meaningless for keywords: '2025' vs '2026' are near-equal
+            # vectors but disjoint BM25 terms, so keyword results are cached by exact query.
+            _normalize_query(search.query) if search and search.kind == "keyword" else None,
             plan.vector_weight,
             plan.bm25_weight,
             plan.candidate_limit,
@@ -643,6 +690,7 @@ def _ask_cache_scope(plan: AskPlan) -> str:
         (
             "ask",
             _select_cache_scope(plan.context),
+            _normalize_query(plan.context.search.query) if plan.context.search else None,
             plan.model,
             plan.with_citations,
         )
@@ -718,12 +766,12 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
         ]
     if isinstance(plan, SelectPlan):
         steps: list[ExplainStep] = []
-        if plan.search is not None and (
-            plan.search.kind in ("similar", "hybrid") or plan.use_semantic_cache
-        ):
+        if plan.search is not None and plan.search.kind in ("similar", "hybrid"):
             steps.append(ExplainStep(name="EmbedQuery", detail=f"kind={plan.search.kind}"))
         if plan.use_semantic_cache:
-            steps.append(ExplainStep(name="SemanticCacheLookup", detail="cosine >= threshold"))
+            exact = plan.search is not None and plan.search.kind == "keyword"
+            detail = "exact query match" if exact else "cosine >= threshold"
+            steps.append(ExplainStep(name="SemanticCacheLookup", detail=detail))
         mode = plan.filter_mode or "none"
         search_kind = plan.search.kind if plan.search else "scan"
         steps.append(
@@ -741,6 +789,8 @@ def _describe_planned_steps(plan: ExecutablePlan) -> list[ExplainStep]:
                     detail=f"model={plan.rerank.model or 'default'}, top_k={plan.rerank.top_k}",
                 )
             )
+        if plan.order_by is not None:
+            steps.append(ExplainStep(name="OrderBy", detail=_order_by_detail(plan)))
         steps.append(ExplainStep(name="Project", detail="Format output columns"))
         return steps
     if isinstance(plan, AskPlan):

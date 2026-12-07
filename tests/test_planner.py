@@ -372,3 +372,10 @@ def test_explain_without_analyze() -> None:
 def test_show_and_drop_collections() -> None:
     assert plan("SHOW COLLECTIONS") == ShowCollectionsPlan()
     assert plan("DROP COLLECTION kb") == DropCollectionPlan(collection="kb")
+
+
+@pytest.mark.parametrize("op", ["SIMILAR TO 'x'", "KEYWORD MATCH 'x'", "HYBRID MATCH 'x'"])
+def test_rag_search_only_on_content_column(op: str) -> None:
+    with pytest.raises(PlanError, match="only support the 'content' column"):
+        build_plan(parse(f"SELECT * FROM d WHERE source {op}"))
+    assert isinstance(build_plan(parse(f"SELECT * FROM d WHERE content {op}")), SelectPlan)

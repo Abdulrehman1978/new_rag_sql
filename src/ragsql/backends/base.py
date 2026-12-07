@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 
-from ragsql.ast import ScalarValue
+from ragsql.ast import ScalarValue, ScoreExpr
 from ragsql.planner import SelectPlan
 
 
@@ -30,6 +30,31 @@ class SearchHit:
     score: float = 0.0
 
 
+def hit_field(hit: SearchHit, name: str) -> Any:
+    if name in ("chunk_id", "doc_id", "source", "content"):
+        return getattr(hit, name)
+    return hit.metadata.get(name)
+
+
+def order_hits(plan: SelectPlan, hits: list[SearchHit]) -> list[SearchHit]:
+    """Apply ORDER BY; mixed value types never raise and missing values always sort last."""
+    if plan.order_by is None:
+        return hits
+    expr = plan.order_by.expr
+    reverse = plan.order_by.direction == "DESC"
+    score_aliases = {p.alias for p in plan.projections if isinstance(p.expr, ScoreExpr)}
+    if isinstance(expr, ScoreExpr) or expr.name in score_aliases:
+        return sorted(hits, key=lambda h: h.score, reverse=reverse)
+    present = [h for h in hits if hit_field(h, expr.name) is not None]
+    missing = [h for h in hits if hit_field(h, expr.name) is None]
+
+    def key(h: SearchHit) -> tuple[int, Any]:
+        v = hit_field(h, expr.name)
+        return (0, v) if isinstance(v, int | float) else (1, str(v))  # numbers before strings
+
+    return sorted(present, key=key, reverse=reverse) + missing
+
+
 @dataclass(frozen=True)
 class CollectionInfo:
     name: str
@@ -39,7 +64,15 @@ class CollectionInfo:
 class StorageBackend(Protocol):
     """Storage and retrieval interface implemented by concrete backends."""
 
-    def upsert_chunks(self, collection: str, chunks: Sequence[ChunkRecord]) -> int: ...
+    def upsert_chunks(
+        self,
+        collection: str,
+        chunks: Sequence[ChunkRecord],
+        *,
+        embed_model: str | None = None,
+    ) -> int: ...
+
+    def collection_embed_model(self, collection: str) -> str | None: ...
 
     def show_collections(self) -> list[CollectionInfo]: ...
 

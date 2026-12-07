@@ -4,23 +4,22 @@ from __future__ import annotations
 
 import json
 import math
+import operator
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Any
 
 import duckdb
 
 from ragsql.ast import (
     BoolExpr,
-    ColumnExpr,
     ComparisonPredicate,
     InPredicate,
     Predicate,
-    ScalarValue,
-    ScoreExpr,
 )
-from ragsql.backends.base import ChunkRecord, CollectionInfo, SearchHit
+from ragsql.backends.base import ChunkRecord, CollectionInfo, SearchHit, hit_field, order_hits
 from ragsql.planner import SelectPlan
 
 _IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
@@ -28,6 +27,21 @@ _TOKEN_RE = re.compile(r"[0-9A-Za-z가-힣]+")
 _HANGUL_RE = re.compile(r"[가-힣]")
 _BUILTIN_COLUMNS = frozenset({"chunk_id", "doc_id", "source", "content"})
 _REGISTRY_TABLE = "_ragsql_collections"
+_OPS: dict[str, Callable[[Any, Any], bool]] = {
+    "=": operator.eq,
+    "!=": operator.ne,
+    "<": operator.lt,
+    "<=": operator.le,
+    ">": operator.gt,
+    ">=": operator.ge,
+}
+# Python type class -> DuckDB json_type() values it may match. Comparisons across
+# classes (e.g. '2026' vs 2026) are FALSE in both prefilter (SQL) and postfilter (Python).
+_JSON_TYPES = {
+    "bool": "('BOOLEAN')",
+    "num": "('BIGINT', 'UBIGINT', 'DOUBLE')",
+    "str": "('VARCHAR')",
+}
 
 
 def _validate_ident(name: str) -> str:
@@ -103,39 +117,59 @@ def _normalize_scores(values: Sequence[float]) -> list[float]:
     return [1.0 if v > 0 else 0.0 for v in values]
 
 
-def _column_sql_expr(column: str, sample_value: ScalarValue) -> str:
-    col = _validate_ident(column)
-    if col in _BUILTIN_COLUMNS:
-        return f'"{col}"'
-    json_path = f"$.{col}"
-    if isinstance(sample_value, bool):
-        return f"TRY_CAST(json_extract(metadata, '{json_path}') AS BOOLEAN)"
-    if isinstance(sample_value, int | float):
-        return f"TRY_CAST(json_extract(metadata, '{json_path}') AS DOUBLE)"
-    return f"json_extract_string(metadata, '{json_path}')"
+def _type_class(value: Any) -> str | None:
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int | float):
+        return "num"
+    if isinstance(value, str):
+        return "str"
+    return None
+
+
+def _check_op(op: str) -> str:
+    if op not in _OPS:
+        raise ValueError(f"Unsupported comparison operator: {op!r}")
+    return op
+
+
+def _in_as_or(pred: InPredicate) -> BoolExpr:
+    """IN (a, b) == (col = a OR col = b): one comparison semantic for SQL and Python."""
+    return BoolExpr(
+        op="OR",
+        operands=tuple(ComparisonPredicate(pred.column, "=", v) for v in pred.values),
+    )
 
 
 def _compile_predicate(pred: Predicate) -> tuple[str, list[Any]]:
     if isinstance(pred, ComparisonPredicate):
-        lhs = _column_sql_expr(pred.column, pred.value)
-        is_int = isinstance(pred.value, int) and not isinstance(pred.value, bool)
-        param: Any = float(pred.value) if is_int else pred.value
-        return f"({lhs} {pred.op} ?)", [param]
+        op = _check_op(pred.op)
+        col = _validate_ident(pred.column)
+        kind = _type_class(pred.value)
+        if kind is None:
+            raise ValueError(f"Unsupported filter value: {pred.value!r}")
+        param: Any = float(pred.value) if kind == "num" else pred.value
+        if col in _BUILTIN_COLUMNS:  # VARCHAR columns
+            return (f'("{col}" {op} ?)', [param]) if kind == "str" else ("(1 = 0)", [])
+        path = f"$.{col}"
+        if kind == "str":
+            value_sql = f"json_extract_string(metadata, '{path}')"
+        else:
+            sql_type = "BOOLEAN" if kind == "bool" else "DOUBLE"
+            value_sql = f"TRY_CAST(json_extract(metadata, '{path}') AS {sql_type})"
+        type_ok = f"json_type(metadata, '{path}') IN {_JSON_TYPES[kind]}"
+        return f"({type_ok} AND {value_sql} {op} ?)", [param]
 
     if isinstance(pred, InPredicate):
         if not pred.values:
             return "(1 = 0)", []
-        lhs = _column_sql_expr(pred.column, pred.values[0])
-        placeholders = ", ".join("?" for _ in pred.values)
-        params = [
-            float(v) if isinstance(v, int) and not isinstance(v, bool) else v
-            for v in pred.values
-        ]
-        return f"({lhs} IN ({placeholders}))", params
+        return _compile_predicate(_in_as_or(pred))
 
     if isinstance(pred, BoolExpr):
+        if pred.op not in ("AND", "OR"):
+            raise ValueError(f"Unsupported boolean operator: {pred.op!r}")
         parts: list[str] = []
-        params = []
+        params: list[Any] = []
         for operand in pred.operands:
             sql_part, sub_params = _compile_predicate(operand)
             parts.append(sql_part)
@@ -147,16 +181,16 @@ def _compile_predicate(pred: Predicate) -> tuple[str, list[Any]]:
 
 
 def _matches_predicate_in_memory(pred: Predicate, hit: SearchHit) -> bool:
-    """Evaluate a metadata predicate in Python for postfilter mode."""
+    """Evaluate a metadata predicate in Python for postfilter mode (same semantics as SQL)."""
     if isinstance(pred, ComparisonPredicate):
-        actual = _resolve_field(hit, pred.column)
-        if actual is None:
+        actual = hit_field(hit, pred.column)
+        kind = _type_class(actual)
+        if kind is None or kind != _type_class(pred.value):
             return False
-        return _compare(actual, pred.op, pred.value)
+        return bool(_OPS[_check_op(pred.op)](actual, pred.value))
 
     if isinstance(pred, InPredicate):
-        actual = _resolve_field(hit, pred.column)
-        return actual in pred.values
+        return bool(pred.values) and _matches_predicate_in_memory(_in_as_or(pred), hit)
 
     if isinstance(pred, BoolExpr):
         if pred.op == "AND":
@@ -166,35 +200,28 @@ def _matches_predicate_in_memory(pred: Predicate, hit: SearchHit) -> bool:
     raise ValueError(f"Unsupported filter predicate: {type(pred).__name__}")
 
 
-def _resolve_field(hit: SearchHit, name: str) -> Any:
-    if name == "chunk_id":
-        return hit.chunk_id
-    if name == "doc_id":
-        return hit.doc_id
-    if name == "source":
-        return hit.source
-    if name == "content":
-        return hit.content
-    return hit.metadata.get(name)
+def _build_select_sql(plan: SelectPlan) -> tuple[str, list[Any]]:
+    """The one SQL statement both query() runs and explain_sql() shows.
+
+    Returns the SQL and its WHERE params; a vector search's query embedding is bound
+    first. LIMIT is applied in Python after scoring/ordering, so it is never in the SQL.
+    """
+    cols = "chunk_id, doc_id, source, content, metadata"
+    if plan.search is not None and plan.search.kind in ("similar", "hybrid"):
+        cols += ", list_cosine_similarity(embedding, CAST(? AS DOUBLE[])) AS vec_score"
+    where_sql = ""
+    params: list[Any] = []
+    if plan.metadata_filter is not None and plan.filter_mode != "postfilter":
+        clause, params = _compile_predicate(plan.metadata_filter)
+        where_sql = f" WHERE {clause}"
+    return f'SELECT {cols} FROM "{_table_name(plan.collection)}"{where_sql}', params
 
 
-def _compare(actual: Any, op: str, expected: ScalarValue) -> bool:
-    try:
-        if op == "=":
-            return bool(actual == expected)
-        if op == "!=":
-            return bool(actual != expected)
-        if op == "<":
-            return bool(actual < expected)
-        if op == "<=":
-            return bool(actual <= expected)
-        if op == ">":
-            return bool(actual > expected)
-        if op == ">=":
-            return bool(actual >= expected)
-    except TypeError:
-        return False
-    return False
+def _finite(value: Any) -> float:
+    """Cosine similarity is NULL/NaN for zero vectors (e.g. a token-less query): score 0."""
+    if value is None or math.isnan(value):
+        return 0.0
+    return float(value)
 
 
 class DuckDBBackend:
@@ -205,9 +232,22 @@ class DuckDBBackend:
         self._conn.execute(
             f'CREATE TABLE IF NOT EXISTS "{_REGISTRY_TABLE}" (name VARCHAR PRIMARY KEY)'
         )
+        # Older database files predate this column.
+        self._conn.execute(
+            f'ALTER TABLE "{_REGISTRY_TABLE}" ADD COLUMN IF NOT EXISTS embed_model VARCHAR'
+        )
 
-    def _ensure_collection(self, collection: str) -> str:
+    def _ensure_collection(self, collection: str, embed_model: str | None) -> str:
         tbl = _table_name(collection)
+        row = self._conn.execute(
+            f'SELECT embed_model FROM "{_REGISTRY_TABLE}" WHERE name = ?', [collection]
+        ).fetchone()
+        if row is not None and row[0] != embed_model:
+            raise ValueError(
+                f"Collection '{collection}' is embedded with model "
+                f"{row[0] or 'default'!r}; cannot add chunks embedded with "
+                f"{embed_model or 'default'!r} (DROP the collection to change models)"
+            )
         self._conn.execute(
             f"""
             CREATE TABLE IF NOT EXISTS "{tbl}" (
@@ -221,10 +261,18 @@ class DuckDBBackend:
             """
         )
         self._conn.execute(
-            f'INSERT OR IGNORE INTO "{_REGISTRY_TABLE}" (name) VALUES (?)',
-            [collection],
+            f'INSERT OR IGNORE INTO "{_REGISTRY_TABLE}" (name, embed_model) VALUES (?, ?)',
+            [collection, embed_model],
         )
         return tbl
+
+    def collection_embed_model(self, collection: str) -> str | None:
+        """Embedding model recorded at ingest (None: provider default or no such collection)."""
+        _validate_ident(collection)
+        row = self._conn.execute(
+            f'SELECT embed_model FROM "{_REGISTRY_TABLE}" WHERE name = ?', [collection]
+        ).fetchone()
+        return row[0] if row else None
 
     def _collection_exists(self, collection: str) -> bool:
         _validate_ident(collection)
@@ -234,8 +282,14 @@ class DuckDBBackend:
         ).fetchone()
         return row is not None
 
-    def upsert_chunks(self, collection: str, chunks: Sequence[ChunkRecord]) -> int:
-        tbl = self._ensure_collection(collection)
+    def upsert_chunks(
+        self,
+        collection: str,
+        chunks: Sequence[ChunkRecord],
+        *,
+        embed_model: str | None = None,
+    ) -> int:
+        tbl = self._ensure_collection(collection, embed_model)
         if not chunks:
             return 0
         rows = [
@@ -249,14 +303,27 @@ class DuckDBBackend:
             )
             for c in chunks
         ]
-        self._conn.executemany(
-            f"""
-            INSERT OR REPLACE INTO "{tbl}"
-            (chunk_id, doc_id, source, content, embedding, metadata)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            rows,
-        )
+        doc_ids = sorted({c.doc_id for c in chunks})
+        # Re-ingesting a document replaces all of its chunks, so a shrunken file leaves no
+        # stale tail; one transaction so a failed insert cannot lose the old chunks.
+        self._conn.begin()
+        try:
+            self._conn.execute(
+                f'DELETE FROM "{tbl}" WHERE doc_id IN ({", ".join("?" for _ in doc_ids)})',
+                doc_ids,
+            )
+            self._conn.executemany(
+                f"""
+                INSERT INTO "{tbl}"
+                (chunk_id, doc_id, source, content, embedding, metadata)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
         return len(rows)
 
     def show_collections(self) -> list[CollectionInfo]:
@@ -286,101 +353,63 @@ class DuckDBBackend:
         return True
 
     def explain_sql(self, plan: SelectPlan) -> str:
-        tbl = _table_name(plan.collection)
-        use_sql_where = plan.metadata_filter is not None and plan.filter_mode != "postfilter"
-        where_sql = ""
-        if use_sql_where and plan.metadata_filter is not None:
-            clause, _ = _compile_predicate(plan.metadata_filter)
-            where_sql = f" WHERE {clause}"
-
-        if plan.search is not None and plan.search.kind in ("similar", "hybrid"):
-            score_expr = "COALESCE(list_cosine_similarity(embedding, CAST(? AS DOUBLE[])), 0.0)"
-            sql = (
-                f"SELECT chunk_id, doc_id, source, content, metadata, "
-                f"{score_expr} AS vec_score "
-                f'FROM "{tbl}"{where_sql}'
-            )
-        else:
-            sql = f'SELECT chunk_id, doc_id, source, content, metadata FROM "{tbl}"{where_sql}'
-
-        if plan.search is None and plan.candidate_limit is not None:
-            sql += f" LIMIT {plan.candidate_limit}"
-        return sql
+        return _build_select_sql(plan)[0]
 
     def query(
         self,
         plan: SelectPlan,
         query_embedding: Sequence[float] | None = None,
     ) -> list[SearchHit]:
+        """Return first-stage candidates: filter -> score -> sort by score desc -> LIMIT.
+
+        RERANK and ORDER BY on search results are the engine's job; a plain scan (no search,
+        so no score) is ordered here so that ORDER BY ... LIMIT keeps the right rows.
+        """
         if not self._collection_exists(plan.collection):
             raise KeyError(f"Collection '{plan.collection}' does not exist")
 
-        tbl = _table_name(plan.collection)
-        pushdown_filter = plan.metadata_filter is not None and plan.filter_mode != "postfilter"
-        where_sql = ""
-        where_params: list[Any] = []
-        if pushdown_filter and plan.metadata_filter is not None:
-            clause, where_params = _compile_predicate(plan.metadata_filter)
-            where_sql = f" WHERE {clause}"
-
         search = plan.search
-        if search is None:
-            rows = self._conn.execute(
-                f'SELECT chunk_id, doc_id, source, content, metadata FROM "{tbl}"{where_sql}',
-                where_params,
-            ).fetchall()
-            hits = [self._row_to_hit(r, score=0.0) for r in rows]
-        elif search.kind == "similar":
+        sql, params = _build_select_sql(plan)
+        has_vec = search is not None and search.kind in ("similar", "hybrid")
+        if has_vec:
             if query_embedding is None:
-                raise ValueError("query_embedding is required for SIMILAR TO search")
-            vec_param = [float(x) for x in query_embedding]
-            rows = self._conn.execute(
-                f"""
-                SELECT chunk_id, doc_id, source, content, metadata,
-                       COALESCE(list_cosine_similarity(embedding, CAST(? AS DOUBLE[])), 0.0) AS s
-                FROM "{tbl}"{where_sql}
-                """,
-                [vec_param, *where_params],
-            ).fetchall()
-            hits = [self._row_to_hit(r[:5], score=float(r[5])) for r in rows]
-        elif search.kind == "keyword":
-            rows = self._conn.execute(
-                f'SELECT chunk_id, doc_id, source, content, metadata FROM "{tbl}"{where_sql}',
-                where_params,
-            ).fetchall()
-            bm25 = _bm25_scores(search.query, [r[3] for r in rows])
-            hits = [self._row_to_hit(r, score=s) for r, s in zip(rows, bm25, strict=True)]
-        elif search.kind == "hybrid":
-            if query_embedding is None:
-                raise ValueError("query_embedding is required for HYBRID MATCH search")
-            vec_param = [float(x) for x in query_embedding]
-            rows = self._conn.execute(
-                f"""
-                SELECT chunk_id, doc_id, source, content, metadata,
-                       COALESCE(list_cosine_similarity(embedding, CAST(? AS DOUBLE[])), 0.0) AS s
-                FROM "{tbl}"{where_sql}
-                """,
-                [vec_param, *where_params],
-            ).fetchall()
-            vec_raw = [float(r[5]) for r in rows]
-            bm25_raw = _bm25_scores(search.query, [r[3] for r in rows])
-            vec_norm = _normalize_scores(vec_raw)
-            bm25_norm = _normalize_scores(bm25_raw)
-            vw = plan.vector_weight if plan.vector_weight is not None else 0.7
-            bw = plan.bm25_weight if plan.bm25_weight is not None else 0.3
-            total_w = vw + bw
-            hits = [
-                self._row_to_hit(r[:5], score=(vw * vn + bw * bn) / total_w)
-                for r, vn, bn in zip(rows, vec_norm, bm25_norm, strict=True)
-            ]
-        else:
-            raise ValueError(f"Unsupported search kind: {search.kind}")
+                raise ValueError(f"query_embedding is required for {search.kind} search")
+            params = [[float(x) for x in query_embedding], *params]
+        rows = self._conn.execute(sql, params).fetchall()
 
-        # Post-filter mode applies metadata filter after retrieval scoring
+        hits = [self._row_to_hit(r, score=0.0) for r in rows]
+        vec = [_finite(r[5]) for r in rows] if has_vec else [0.0] * len(rows)
+        # Postfilter runs *before* scoring, so BM25 IDF/avgdl and hybrid min-max
+        # normalization see exactly the rows prefilter would.
         if plan.metadata_filter is not None and plan.filter_mode == "postfilter":
-            hits = [h for h in hits if _matches_predicate_in_memory(plan.metadata_filter, h)]
+            keep = [
+                i
+                for i, h in enumerate(hits)
+                if _matches_predicate_in_memory(plan.metadata_filter, h)
+            ]
+            hits = [hits[i] for i in keep]
+            vec = [vec[i] for i in keep]
 
-        hits = self._sort_hits(hits, plan)
+        if search is None:
+            hits = order_hits(plan, hits)
+        else:
+            if search.kind == "similar":
+                scores = vec
+            elif search.kind == "keyword":
+                scores = _bm25_scores(search.query, [h.content for h in hits])
+            elif search.kind == "hybrid":
+                bm25_norm = _normalize_scores(_bm25_scores(search.query, [h.content for h in hits]))
+                vw = plan.vector_weight if plan.vector_weight is not None else 0.7
+                bw = plan.bm25_weight if plan.bm25_weight is not None else 0.3
+                scores = [
+                    (vw * vn + bw * bn) / (vw + bw)
+                    for vn, bn in zip(_normalize_scores(vec), bm25_norm, strict=True)
+                ]
+            else:
+                raise ValueError(f"Unsupported search kind: {search.kind}")
+            hits = [replace(h, score=sc) for h, sc in zip(hits, scores, strict=True)]
+            hits.sort(key=lambda h: h.score, reverse=True)
+
         if plan.candidate_limit is not None:
             hits = hits[: plan.candidate_limit]
         return hits
@@ -396,31 +425,6 @@ class DuckDBBackend:
             metadata=metadata,
             score=score,
         )
-
-    def _sort_hits(self, hits: list[SearchHit], plan: SelectPlan) -> list[SearchHit]:
-        if plan.order_by is not None:
-            reverse = plan.order_by.direction == "DESC"
-            expr = plan.order_by.expr
-            if isinstance(expr, ScoreExpr):
-                return sorted(hits, key=lambda h: h.score, reverse=reverse)
-            if isinstance(expr, ColumnExpr):
-                # Support ordering by SCORE() alias (e.g. SELECT SCORE() AS s ... ORDER BY s)
-                score_aliases = {
-                    p.alias for p in plan.projections if isinstance(p.expr, ScoreExpr) and p.alias
-                }
-                if expr.name in score_aliases:
-                    return sorted(hits, key=lambda h: h.score, reverse=reverse)
-                return sorted(
-                    hits,
-                    key=lambda h: (
-                        _resolve_field(h, expr.name) is None,
-                        _resolve_field(h, expr.name),
-                    ),
-                    reverse=reverse,
-                )
-        if plan.search is not None:
-            return sorted(hits, key=lambda h: h.score, reverse=True)
-        return hits
 
     def close(self) -> None:
         self._conn.close()

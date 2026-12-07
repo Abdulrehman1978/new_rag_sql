@@ -92,11 +92,15 @@ def load_and_chunk(
             )
         try:
             display_source = path.relative_to(root).as_posix()
+            doc_key = display_source  # root-relative: unique, and stable if the root moves
         except ValueError:
+            # Outside root only the file name is shown (no local absolute path is stored),
+            # but the id hashes the full path so a/readme.md and b/readme.md don't collide.
             display_source = path.name
+            doc_key = path.as_posix()
 
         text = path.read_text(encoding="utf-8")
-        doc_id = hashlib.sha256(display_source.encode("utf-8")).hexdigest()[:12]
+        doc_id = hashlib.sha256(doc_key.encode("utf-8")).hexdigest()[:12]
         pieces = chunk_text(text, size=size, overlap=overlap)
         for idx, piece in enumerate(pieces):
             chunk_id = f"{doc_id}_{idx:04d}"
